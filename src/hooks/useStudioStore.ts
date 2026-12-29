@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { computeProjectDuration, createInitialDemoState, DEMO_ASSETS } from '../data/demoData';
-import { aivenSync, type SyncStatus } from '../services/aivenSync';
+import { aivenSync, type ApiResult, type SyncStatus } from '../services/aivenSync';
 import { createProviders } from '../services/providers';
 import { buildVoiceRequest } from '../services/providers/voiceBuilder';
 import { formatTimeRangeFromDuration } from '../services/script/parsePlanBlock';
@@ -28,8 +28,15 @@ export interface ToastNotice {
   tone: 'info' | 'success' | 'error';
 }
 
-function makeId(prefix: string): string {
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+function makeUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
 function computeOverallStatus(audio: RenderStatus, video: RenderStatus): RenderStatus {
@@ -37,6 +44,18 @@ function computeOverallStatus(audio: RenderStatus, video: RenderStatus): RenderS
   if (audio === 'gerando' || video === 'gerando') return 'gerando';
   if (audio === 'pronto' && video === 'pronto') return 'pronto';
   return 'pendente';
+}
+
+type ApiErrorShape = Pick<
+  ApiResult<unknown>,
+  'ok' | 'status' | 'offline' | 'unconfigured' | 'error' | 'code' | 'detail'
+>;
+
+function formatApiErrorMessage(res: ApiErrorShape, fallback: string): string {
+  const statusPart = res.status > 0 ? `HTTP ${res.status}` : 'Rede';
+  const base = res.error || fallback;
+  const codePart = res.code ? ` [${res.code}]` : '';
+  return `${statusPart} · ${base}${codePart}`;
 }
 
 function createBootState(): StudioDatabaseState {
@@ -58,10 +77,12 @@ export function useStudioStore() {
   const [syncHttpStatus, setSyncHttpStatus] = useState<number | null>(null);
   const [syncMessage, setSyncMessage] = useState<string>('Verificando rotas /api/*...');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [pendingSyncIds, setPendingSyncIds] = useState<string[]>([]);
 
   const providers = useMemo(() => createProviders(), []);
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
+  const hasBootHydratedRef = useRef(false);
   const stateRef = useRef(state);
   const syncStatusRef = useRef<SyncStatus>(syncStatus);
   stateRef.current = state;
@@ -91,46 +112,63 @@ export function useStudioStore() {
   }, []);
 
   const notify = useCallback((message: string, tone: ToastNotice['tone'] = 'info') => {
-    const id = makeId('toast');
+    const id = makeUuid();
     setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
+    }, 4500);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const markWriteResult = useCallback(
-    (ok: boolean, error?: string, unconfiguredOrOffline?: boolean, status?: number) => {
-      setSyncHttpStatus(typeof status === 'number' ? status : ok ? 200 : null);
-      if (ok) {
+  const addPendingSync = useCallback((entityId: string) => {
+    setPendingSyncIds((prev) => (prev.includes(entityId) ? prev : [...prev, entityId]));
+  }, []);
+
+  const clearPendingSync = useCallback((entityId: string) => {
+    setPendingSyncIds((prev) => prev.filter((id) => id !== entityId));
+  }, []);
+
+  const handleWriteResult = useCallback(
+    (
+      res: ApiErrorShape,
+      options: {
+        entityId?: string;
+        fallbackError: string;
+        notifyOnError?: boolean;
+      }
+    ): boolean => {
+      setSyncHttpStatus(res.status > 0 ? res.status : null);
+      if (res.ok) {
+        if (options.entityId) clearPendingSync(options.entityId);
         setSyncStatus('conectado');
         setSyncMessage('Sincronizado via /api/* com o Aiven');
         setLastSyncedAt(new Date().toISOString());
-        return;
+        return true;
       }
-      if (unconfiguredOrOffline) {
+
+      if (options.entityId) {
+        addPendingSync(options.entityId);
+      }
+      const msg = formatApiErrorMessage(res, options.fallbackError);
+      if (res.offline || res.unconfigured) {
         setSyncStatus('local');
-        setSyncMessage(
-          status && status > 0
-            ? `HTTP ${status} · ${error || 'Modo local ativo.'}`
-            : error || 'Servidor offline — alterações mantidas em memória.'
-        );
-        return;
+        setSyncMessage(msg);
+      } else {
+        setSyncStatus('erro');
+        setSyncMessage(msg);
       }
-      setSyncStatus('erro');
-      setSyncMessage(
-        status && status > 0
-          ? `HTTP ${status} · ${error || 'Falha ao sincronizar alteração.'}`
-          : error || 'Erro ao sincronizar alteração com /api/*.'
-      );
+      if (options.notifyOnError !== false) {
+        notify(msg, res.offline || res.unconfigured ? 'info' : 'error');
+      }
+      return false;
     },
-    []
+    [addPendingSync, clearPendingSync, notify]
   );
 
-  const scheduleDebouncedSync = useCallback((key: string, fn: () => Promise<void>, delayMs = 450) => {
+  const scheduleDebouncedSync = useCallback((key: string, fn: () => Promise<void>, delayMs = 500) => {
     const prev = debounceTimersRef.current.get(key);
     if (prev) window.clearTimeout(prev);
     const timer = window.setTimeout(() => {
@@ -180,14 +218,11 @@ export function useStudioStore() {
         aivenSync.fetchCharacters(),
       ]);
 
+      // Se o GET inicial falhar (ex.: 500), registra uma única vez e interrompe sem loops repetidos
       if (!projRes.ok || !charRes.ok) {
         const failed = !projRes.ok ? projRes : charRes;
-        const statusCode = failed.status;
-        setSyncHttpStatus(statusCode);
-        const msg =
-          statusCode > 0
-            ? `HTTP ${statusCode} · ${failed.error || 'Falha ao ler dados em /api/*.'}`
-            : failed.error || 'Falha ao carregar dados de /api/*.';
+        setSyncHttpStatus(failed.status);
+        const msg = formatApiErrorMessage(failed, 'Falha ao ler dados em /api/*.');
         setSyncStatus(failed.offline || failed.unconfigured ? 'local' : 'erro');
         setSyncMessage(msg);
         if (manual) {
@@ -199,13 +234,26 @@ export function useStudioStore() {
       let remoteProjects = projRes.data?.projects ?? [];
       let remoteCharacters = charRes.data?.characters ?? [];
 
-      // Caso o banco esteja vazio na primeira conexão, popula com o projeto de demonstração
+      // Caso o banco esteja vazio na primeira conexão, popula com o projeto de demonstração (UUIDs válidos)
       if (remoteProjects.length === 0 && remoteCharacters.length === 0) {
         const seeded = createInitialDemoState();
-        await Promise.all(seeded.characters.map((c) => aivenSync.upsertCharacter(c)));
-        await Promise.all(seeded.projects.map((p) => aivenSync.createProject(p)));
-        remoteProjects = seeded.projects;
-        remoteCharacters = seeded.characters;
+        const seedChars = await Promise.all(
+          seeded.characters.map((c) => aivenSync.upsertCharacter(c))
+        );
+        const seedProjs = await Promise.all(
+          seeded.projects.map((p) => aivenSync.createProject(p))
+        );
+        const failedSeed = [...seedChars, ...seedProjs].find((r) => !r.ok);
+        if (failedSeed) {
+          setSyncHttpStatus(failedSeed.status);
+          const msg = formatApiErrorMessage(failedSeed, 'Falha ao inicializar dados de exemplo no Aiven.');
+          setSyncStatus('erro');
+          setSyncMessage(msg);
+          if (manual) notify(msg, 'error');
+          return;
+        }
+        remoteProjects = seedProjs.map((r, i) => r.data?.project ?? seeded.projects[i]);
+        remoteCharacters = seedChars.map((r, i) => r.data?.character ?? seeded.characters[i]);
       }
 
       const prefs = loadPreferences();
@@ -220,6 +268,7 @@ export function useStudioStore() {
         characters: remoteCharacters,
         activeProjectId: resolvedActiveId,
       }));
+      setPendingSyncIds([]);
       setSyncStatus('conectado');
       setSyncHttpStatus(health.status || 200);
       setSyncMessage(
@@ -235,7 +284,10 @@ export function useStudioStore() {
     [notify]
   );
 
+  // Dispara apenas uma vez ao montar (evita loops em StrictMode ou quando o GET inicial retorna 500)
   useEffect(() => {
+    if (hasBootHydratedRef.current) return;
+    hasBootHydratedRef.current = true;
     void hydrateFromAiven(false);
   }, [hydrateFromAiven]);
 
@@ -258,7 +310,7 @@ export function useStudioStore() {
       const now = new Date().toISOString();
       const formatMeta = FORMAT_META[payload.format];
       const newProject: VideoProject = {
-        id: makeId('proj'),
+        id: makeUuid(),
         title: payload.title.trim() || 'Novo Projeto',
         synopsis: payload.synopsis.trim(),
         format: payload.format,
@@ -284,7 +336,7 @@ export function useStudioStore() {
         },
         scenes: [
           {
-            id: makeId('scene'),
+            id: makeUuid(),
             title: 'Cena de Abertura',
             shotCode: 'Plano 1.1',
             timeRange: '00:00-00:08',
@@ -323,12 +375,15 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.createProject(newProject).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+          handleWriteResult(res, {
+            entityId: newProject.id,
+            fallbackError: 'Falha ao salvar projeto no Aiven.',
+          });
         });
       }
       return newProject;
     },
-    [markWriteResult, notify]
+    [handleWriteResult, notify]
   );
 
   const updateProject = useCallback(
@@ -362,10 +417,13 @@ export function useStudioStore() {
           format: current.format,
           exportSettings: current.exportSettings,
         });
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+        handleWriteResult(res, {
+          entityId: projectId,
+          fallbackError: 'Falha ao atualizar projeto no Aiven.',
+        });
       });
     },
-    [markWriteResult, scheduleDebouncedSync]
+    [handleWriteResult, scheduleDebouncedSync]
   );
 
   const duplicateProject = useCallback(
@@ -375,13 +433,13 @@ export function useStudioStore() {
       const now = new Date().toISOString();
       const copy: VideoProject = {
         ...source,
-        id: makeId('proj'),
+        id: makeUuid(),
         title: `${source.title} (Cópia)`,
         createdAt: now,
         updatedAt: now,
         scenes: source.scenes.map((s) => ({
           ...s,
-          id: makeId('scene'),
+          id: makeUuid(),
           assets: { ...s.assets },
         })),
         exportSettings: {
@@ -398,15 +456,21 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.createProject(copy).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+          handleWriteResult(res, {
+            entityId: copy.id,
+            fallbackError: 'Falha ao duplicar projeto no Aiven.',
+          });
         });
       }
     },
-    [markWriteResult, notify]
+    [handleWriteResult, notify]
   );
 
   const deleteProject = useCallback(
     (projectId: string) => {
+      const snapshot = stateRef.current.projects;
+      const prevActiveId = stateRef.current.activeProjectId;
+
       setState((prev) => {
         const remaining = prev.projects.filter((p) => p.id !== projectId);
         const nextActive =
@@ -417,15 +481,31 @@ export function useStudioStore() {
           activeProjectId: nextActive,
         };
       });
-      notify('Projeto excluído.', 'info');
 
-      if (syncStatusRef.current === 'conectado') {
-        void aivenSync.deleteProject(projectId).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
-        });
+      if (syncStatusRef.current !== 'conectado') {
+        notify('Projeto excluído (modo local).', 'info');
+        return;
       }
+
+      void aivenSync.deleteProject(projectId).then((res) => {
+        if (
+          handleWriteResult(res, {
+            fallbackError: 'Falha ao excluir projeto no Aiven.',
+          })
+        ) {
+          clearPendingSync(projectId);
+          notify('Projeto excluído.', 'info');
+        } else {
+          // Reverte na UI para manter consistência com o banco
+          setState((prev) => ({
+            ...prev,
+            projects: snapshot,
+            activeProjectId: prevActiveId,
+          }));
+        }
+      });
     },
-    [markWriteResult, notify]
+    [clearPendingSync, handleWriteResult, notify]
   );
 
   const updateExportSettings = useCallback(
@@ -455,10 +535,13 @@ export function useStudioStore() {
         const res = await aivenSync.updateProject(projectId, {
           exportSettings: current.exportSettings,
         });
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+        handleWriteResult(res, {
+          entityId: projectId,
+          fallbackError: 'Falha ao salvar configurações de exportação no Aiven.',
+        });
       });
     },
-    [markWriteResult, scheduleDebouncedSync]
+    [handleWriteResult, scheduleDebouncedSync]
   );
 
   // --- Personagens ---
@@ -466,7 +549,7 @@ export function useStudioStore() {
     (payload?: Partial<Omit<Character, 'id' | 'createdAt' | 'updatedAt'>>) => {
       const now = new Date().toISOString();
       const newChar: Character = {
-        id: makeId('char'),
+        id: makeUuid(),
         name: payload?.name || 'Novo Personagem',
         role: payload?.role || 'Papel narrativo',
         physicalDescription: payload?.physicalDescription || '',
@@ -487,12 +570,15 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.upsertCharacter(newChar).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+          handleWriteResult(res, {
+            entityId: newChar.id,
+            fallbackError: 'Falha ao salvar personagem no Aiven.',
+          });
         });
       }
       return newChar;
     },
-    [markWriteResult, notify]
+    [handleWriteResult, notify]
   );
 
   const updateCharacter = useCallback(
@@ -515,14 +601,20 @@ export function useStudioStore() {
         const current = stateRef.current.characters.find((c) => c.id === characterId);
         if (!current) return;
         const res = await aivenSync.updateCharacter(characterId, current);
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+        handleWriteResult(res, {
+          entityId: characterId,
+          fallbackError: 'Falha ao atualizar personagem no Aiven.',
+        });
       });
     },
-    [markWriteResult, scheduleDebouncedSync]
+    [handleWriteResult, scheduleDebouncedSync]
   );
 
   const deleteCharacter = useCallback(
     (characterId: string) => {
+      const prevCharacters = stateRef.current.characters;
+      const prevProjects = stateRef.current.projects;
+
       setState((prev) => ({
         ...prev,
         characters: prev.characters.filter((c) => c.id !== characterId),
@@ -534,15 +626,31 @@ export function useStudioStore() {
           })),
         })),
       }));
-      notify('Personagem removido da biblioteca.', 'info');
 
-      if (syncStatusRef.current === 'conectado') {
-        void aivenSync.deleteCharacter(characterId).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
-        });
+      if (syncStatusRef.current !== 'conectado') {
+        notify('Personagem removido (modo local).', 'info');
+        return;
       }
+
+      void aivenSync.deleteCharacter(characterId).then((res) => {
+        if (
+          handleWriteResult(res, {
+            fallbackError: 'Falha ao remover personagem no Aiven.',
+          })
+        ) {
+          clearPendingSync(characterId);
+          notify('Personagem removido da biblioteca.', 'info');
+        } else {
+          // Reverte na UI para manter consistência com o banco
+          setState((prev) => ({
+            ...prev,
+            characters: prevCharacters,
+            projects: prevProjects,
+          }));
+        }
+      });
     },
-    [markWriteResult, notify]
+    [clearPendingSync, handleWriteResult, notify]
   );
 
   // --- Cenas ---
@@ -557,7 +665,7 @@ export function useStudioStore() {
       ];
       const startSec = targetProj ? computeProjectDuration(targetProj.scenes) : 0;
       const newScene: Scene = {
-        id: makeId('scene'),
+        id: makeUuid(),
         title: `Cena ${nextOrder + 1}`,
         shotCode: `Plano 1.${nextOrder + 1}`,
         timeRange: formatTimeRangeFromDuration(startSec, 8),
@@ -600,12 +708,15 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.upsertScene(projectId, newScene).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+          handleWriteResult(res, {
+            entityId: newScene.id,
+            fallbackError: 'Falha ao adicionar cena no Aiven.',
+          });
         });
       }
       return newScene;
     },
-    [markWriteResult, notify]
+    [handleWriteResult, notify]
   );
 
   const updateScene = useCallback(
@@ -657,10 +768,13 @@ export function useStudioStore() {
         const scene = proj?.scenes.find((s) => s.id === sceneId);
         if (!scene) return;
         const res = await aivenSync.updateScene(projectId, sceneId, scene);
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+        handleWriteResult(res, {
+          entityId: sceneId,
+          fallbackError: 'Falha ao atualizar cena no Aiven.',
+        });
       });
     },
-    [markWriteResult, scheduleDebouncedSync]
+    [handleWriteResult, scheduleDebouncedSync]
   );
 
   const duplicateScene = useCallback(
@@ -678,7 +792,7 @@ export function useStudioStore() {
           const source = ordered[idx];
           const copy: Scene = {
             ...source,
-            id: makeId('scene'),
+            id: makeUuid(),
             title: `${source.title} (Cópia)`,
             assets: { ...source.assets },
           };
@@ -696,20 +810,33 @@ export function useStudioStore() {
       notify('Cena duplicada na sequência.', 'success');
 
       if (syncStatusRef.current === 'conectado' && duplicatedScene) {
-        const created = duplicatedScene;
+        const created: Scene = duplicatedScene;
         void aivenSync.upsertScene(projectId, created).then(async (res) => {
-          if (res.ok && orderedIds.length > 0) {
-            await aivenSync.reorderScenes(projectId, orderedIds);
+          if (
+            handleWriteResult(res, {
+              entityId: created.id,
+              fallbackError: 'Falha ao duplicar cena no Aiven.',
+            }) &&
+            orderedIds.length > 0
+          ) {
+            const reorderRes = await aivenSync.reorderScenes(projectId, orderedIds);
+            if (!reorderRes.ok) {
+              handleWriteResult(reorderRes, {
+                entityId: projectId,
+                fallbackError: 'Falha ao reordenar cenas no Aiven.',
+              });
+            }
           }
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
     },
-    [markWriteResult, notify]
+    [handleWriteResult, notify]
   );
 
   const deleteScene = useCallback(
     (projectId: string, sceneId: string) => {
+      const prevProjects = stateRef.current.projects;
+
       setState((prev) => ({
         ...prev,
         projects: prev.projects.map((p) => {
@@ -721,19 +848,33 @@ export function useStudioStore() {
           return { ...p, scenes: remaining, updatedAt: new Date().toISOString() };
         }),
       }));
-      notify('Cena removida.', 'info');
 
-      if (syncStatusRef.current === 'conectado') {
-        void aivenSync.deleteScene(sceneId).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
-        });
+      if (syncStatusRef.current !== 'conectado') {
+        notify('Cena removida (modo local).', 'info');
+        return;
       }
+
+      void aivenSync.deleteScene(sceneId).then((res) => {
+        if (
+          handleWriteResult(res, {
+            fallbackError: 'Falha ao remover cena no Aiven.',
+          })
+        ) {
+          clearPendingSync(sceneId);
+          notify('Cena removida.', 'info');
+        } else {
+          // Reverte na UI para manter consistência com o banco
+          setState((prev) => ({ ...prev, projects: prevProjects }));
+        }
+      });
     },
-    [markWriteResult, notify]
+    [clearPendingSync, handleWriteResult, notify]
   );
 
   const reorderScenes = useCallback(
     (projectId: string, orderedSceneIds: string[]) => {
+      const prevProjects = stateRef.current.projects;
+
       setState((prev) => ({
         ...prev,
         projects: prev.projects.map((p) => {
@@ -755,11 +896,18 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.reorderScenes(projectId, orderedSceneIds).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+          if (
+            !handleWriteResult(res, {
+              entityId: projectId,
+              fallbackError: 'Falha ao salvar nova ordem das cenas no Aiven.',
+            })
+          ) {
+            setState((prev) => ({ ...prev, projects: prevProjects }));
+          }
         });
       }
     },
-    [markWriteResult]
+    [handleWriteResult]
   );
 
   // --- Fila de Renderização e Provedores ---
@@ -800,7 +948,7 @@ export function useStudioStore() {
       const scene = project?.scenes.find((s) => s.id === sceneId);
       if (!project || !scene) return;
 
-      const jobId = makeId('job');
+      const jobId = makeUuid();
       const controller = new AbortController();
       controllersRef.current.set(jobId, controller);
 
@@ -909,7 +1057,10 @@ export function useStudioStore() {
               }));
               if (syncStatusRef.current === 'conectado') {
                 void aivenSync.updateCharacter(leadChar.id, { voice: updatedVoice }).then((res) => {
-                  markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+                  handleWriteResult(res, {
+                    entityId: leadChar.id,
+                    fallbackError: 'Falha ao salvar voiceId gerado no Aiven.',
+                  });
                 });
               }
               notify(
@@ -994,7 +1145,10 @@ export function useStudioStore() {
         patchSceneAssets(projectId, sceneId, finalAssets);
         if (syncStatusRef.current === 'conectado') {
           void aivenSync.updateScene(projectId, sceneId, { assets: finalAssets }).then((res) => {
-            markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+            handleWriteResult(res, {
+              entityId: sceneId,
+              fallbackError: 'Falha ao salvar status de render da cena no Aiven.',
+            });
           });
         }
         notify(`"${scene.title}" renderizada (${target}).`, 'success');
@@ -1036,7 +1190,7 @@ export function useStudioStore() {
         controllersRef.current.delete(jobId);
       }
     },
-    [markWriteResult, notify, patchSceneAssets, providers, updateJob]
+    [handleWriteResult, notify, patchSceneAssets, providers, updateJob]
   );
 
   const enqueueAllProjectScenes = useCallback(
@@ -1104,11 +1258,21 @@ export function useStudioStore() {
         ...seeded.projects.map((p) => aivenSync.createProject(p)),
       ]).then((results) => {
         const failed = results.find((r) => !r.ok);
-        markWriteResult(!failed, failed?.error, failed?.offline || failed?.unconfigured, failed?.status);
+        if (failed) {
+          handleWriteResult(failed, {
+            fallbackError: 'Falha ao restaurar dados de exemplo no Aiven.',
+          });
+        } else {
+          setPendingSyncIds([]);
+          handleWriteResult(results[0], {
+            fallbackError: '',
+            notifyOnError: false,
+          });
+        }
       });
     }
     notify('Projeto de demonstração restaurado.', 'info');
-  }, [markWriteResult, notify]);
+  }, [handleWriteResult, notify]);
 
   const activeJobsCount = useMemo(
     () => jobs.filter((j) => j.status === 'gerando').length,
@@ -1125,6 +1289,8 @@ export function useStudioStore() {
     syncHttpStatus,
     syncMessage,
     lastSyncedAt,
+    pendingSyncIds,
+    pendingSyncCount: pendingSyncIds.length,
     retrySync,
     dismissToast,
     setActiveProjectId,

@@ -8,6 +8,15 @@ export const DEMO_ASSETS = {
   sceneStarfield: '/src/assets/images/scene_starfield_terrace_1798517130458.jpg',
 };
 
+const DEMO_PROJECT_ID = '11111111-1111-4111-8111-111111111101';
+const DEMO_CHAR_HELENA_ID = '22222222-2222-4222-8222-222222222201';
+const DEMO_CHAR_RAFAEL_ID = '22222222-2222-4222-8222-222222222202';
+const DEMO_IMG_HELENA_ID = '33333333-3333-4333-8333-333333333301';
+const DEMO_IMG_RAFAEL_ID = '33333333-3333-4333-8333-333333333302';
+const DEMO_SCENE_1_ID = '44444444-4444-4444-8444-444444444401';
+const DEMO_SCENE_2_ID = '44444444-4444-4444-8444-444444444402';
+const DEMO_SCENE_3_ID = '44444444-4444-4444-8444-444444444403';
+
 export function formatTimecode(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const hours = Math.floor(safe / 3600);
@@ -54,7 +63,7 @@ export function createInitialDemoState(): StudioDatabaseState {
 
   return {
     version: 1,
-    activeProjectId: 'proj-observatorio-01',
+    activeProjectId: DEMO_PROJECT_ID,
     simulateFailureMode: false,
     providerSettings: {
       ttsAdapter: 'mock_tts',
@@ -63,7 +72,7 @@ export function createInitialDemoState(): StudioDatabaseState {
     },
     characters: [
       {
-        id: 'char-helena',
+        id: DEMO_CHAR_HELENA_ID,
         name: 'Dra. Helena Vasconcelos',
         role: 'Astrofísica e narradora principal',
         physicalDescription:
@@ -74,7 +83,7 @@ export function createInitialDemoState(): StudioDatabaseState {
           'sem texto na tela, sem marca d’água, sem legendas embutidas, sem distorção facial, sem mãos deformadas',
         images: [
           {
-            id: 'img-helena-1',
+            id: DEMO_IMG_HELENA_ID,
             angle: 'frontal',
             url: DEMO_ASSETS.helenaFront,
             fileName: 'helena_frontal_estudio.jpg',
@@ -90,7 +99,7 @@ export function createInitialDemoState(): StudioDatabaseState {
         updatedAt: now,
       },
       {
-        id: 'char-rafael',
+        id: DEMO_CHAR_RAFAEL_ID,
         name: 'Rafael Nogueira',
         role: 'Engenheiro de som e documentarista',
         physicalDescription:
@@ -101,7 +110,7 @@ export function createInitialDemoState(): StudioDatabaseState {
           'sem texto na tela, sem marca d’água, sem legendas embutidas, sem aparência plástica, sem ruído excessivo',
         images: [
           {
-            id: 'img-rafael-1',
+            id: DEMO_IMG_RAFAEL_ID,
             angle: 'frontal',
             url: DEMO_ASSETS.rafaelFront,
             fileName: 'rafael_frontal_estudio.jpg',
@@ -119,7 +128,7 @@ export function createInitialDemoState(): StudioDatabaseState {
     ],
     projects: [
       {
-        id: 'proj-observatorio-01',
+        id: DEMO_PROJECT_ID,
         title: 'Crônicas do Observatório',
         synopsis:
           'Minidocumentário sobre as madrugadas de observação astronômica no topo da serra, combinando narração vocal clonada e continuidade cinematográfica.',
@@ -146,11 +155,11 @@ export function createInitialDemoState(): StudioDatabaseState {
         },
         scenes: [
           {
-            id: 'scene-01',
+            id: DEMO_SCENE_1_ID,
             title: 'Abertura na Serra',
             shotCode: 'Plano 1.1',
             timeRange: '00:00-00:10',
-            characterIds: ['char-helena'],
+            characterIds: [DEMO_CHAR_HELENA_ID],
             dialogue:
               'Quando as nuvens finalmente se acomodam abaixo do cume, o silêncio da serra revela mais do que qualquer mapa estelar.',
             dialogueText:
@@ -179,11 +188,11 @@ export function createInitialDemoState(): StudioDatabaseState {
             },
           },
           {
-            id: 'scene-02',
+            id: DEMO_SCENE_2_ID,
             title: 'Caderno de Telemetria',
             shotCode: 'Plano 1.2',
             timeRange: '00:10-00:22',
-            characterIds: ['char-helena', 'char-rafael'],
+            characterIds: [DEMO_CHAR_HELENA_ID, DEMO_CHAR_RAFAEL_ID],
             dialogue:
               'Cada sequência registrada aqui dura poucos segundos na captura, mas juntas elas reconstroem horas inteiras de história do céu.',
             dialogueText:
@@ -212,11 +221,11 @@ export function createInitialDemoState(): StudioDatabaseState {
             },
           },
           {
-            id: 'scene-03',
+            id: DEMO_SCENE_3_ID,
             title: 'O Horizonte Estrelado',
             shotCode: 'Plano 1.3',
             timeRange: '00:22-00:31',
-            characterIds: ['char-rafael'],
+            characterIds: [DEMO_CHAR_RAFAEL_ID],
             dialogue:
               'Antes do amanhecer, basta olhar para o horizonte para lembrar por que continuamos apontando nossas lentes para longe.',
             dialogueText:

@@ -1,8 +1,25 @@
+import crypto from 'crypto';
+
 export const JSON_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
   'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
 };
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value) {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+export function generateUuid() {
+  return crypto.randomUUID();
+}
+
+export function redactDbSecrets(message) {
+  if (typeof message !== 'string') return String(message ?? '');
+  return message.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[DATABASE_URL]');
+}
 
 export function jsonResponse(statusCode, payload) {
   return {
@@ -12,6 +29,59 @@ export function jsonResponse(statusCode, payload) {
   };
 }
 
+export function dbErrorResponse(err, fallbackMessage = 'Erro ao acessar o banco de dados.') {
+  const code = typeof err?.code === 'string' ? err.code : null;
+  const detail = redactDbSecrets(err?.message || 'Erro desconhecido no PostgreSQL.');
+
+  if (code === '22P02') {
+    return jsonResponse(400, {
+      ok: false,
+      error: 'Formato de identificador (UUID) ou dado inválido.',
+      code,
+      detail,
+    });
+  }
+  if (code === '23503') {
+    return jsonResponse(409, {
+      ok: false,
+      error: 'Não foi possível concluir a operação devido a registros vinculados (foreign key).',
+      code,
+      detail,
+    });
+  }
+  if (code === '23505') {
+    return jsonResponse(409, {
+      ok: false,
+      error: 'Já existe um registro com este identificador.',
+      code,
+      detail,
+    });
+  }
+  if (code === '23502') {
+    return jsonResponse(400, {
+      ok: false,
+      error: 'Campo obrigatório ausente para gravar no banco.',
+      code,
+      detail,
+    });
+  }
+  if (code === '23514') {
+    return jsonResponse(400, {
+      ok: false,
+      error: 'Valor fora do permitido pela validação da tabela.',
+      code,
+      detail,
+    });
+  }
+
+  return jsonResponse(500, {
+    ok: false,
+    error: fallbackMessage,
+    code,
+    detail,
+  });
+}
+
 export function methodNotAllowed(allowed = ['GET', 'POST', 'PUT', 'DELETE']) {
   return {
     statusCode: 405,
@@ -19,7 +89,11 @@ export function methodNotAllowed(allowed = ['GET', 'POST', 'PUT', 'DELETE']) {
       ...JSON_HEADERS,
       Allow: allowed.join(', '),
     },
-    body: JSON.stringify({ error: `Método não permitido. Use: ${allowed.join(', ')}.` }),
+    body: JSON.stringify({
+      ok: false,
+      error: `Método não permitido. Use: ${allowed.join(', ')}.`,
+      code: 'METHOD_NOT_ALLOWED',
+    }),
   };
 }
 

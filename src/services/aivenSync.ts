@@ -18,6 +18,8 @@ export interface ApiResult<T> {
   offline?: boolean;
   unconfigured?: boolean;
   error?: string;
+  code?: string | null;
+  detail?: string;
 }
 
 export interface AssetMetadataInput {
@@ -93,12 +95,16 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<ApiResult<
           : response.statusText
             ? `HTTP ${response.status} ${response.statusText}`
             : `Falha HTTP ${response.status} ao acessar ${url}.`;
+      const code = typeof json?.code === 'string' ? json.code : null;
+      const detail = typeof json?.detail === 'string' ? json.detail : undefined;
       return {
         ok: false,
         status: response.status,
         data: (json ?? undefined) as T | undefined,
         unconfigured: response.status === 503 && json?.configured === false,
         error: errorMsg,
+        code,
+        detail,
       };
     }
 

@@ -74,6 +74,7 @@ export default function App() {
         syncStatus={store.syncStatus}
         syncHttpStatus={store.syncHttpStatus}
         syncMessage={store.syncMessage}
+        pendingSyncCount={store.pendingSyncCount}
         onRetrySync={store.retrySync}
         onResetDemo={store.resetDemoData}
         mobileOpen={mobileMenuOpen}

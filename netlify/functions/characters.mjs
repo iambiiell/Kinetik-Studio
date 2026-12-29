@@ -1,10 +1,23 @@
-import { ensureSchema, getPool, isDatabaseConfigured, mapCharacterRow } from './_lib/db.mjs';
 import {
+  buildOrderByClause,
+  buildUpdateByIdQuery,
+  buildUpsertQuery,
+  ensureSchema,
+  getPool,
+  getTableMeta,
+  hasColumn,
+  isDatabaseConfigured,
+  isUuidColumn,
+  mapCharacterRow,
+} from './_lib/db.mjs';
+import {
+  dbErrorResponse,
+  generateUuid,
   getQueryParam,
+  isValidUuid,
   jsonResponse,
   methodNotAllowed,
   parseJsonBody,
-  sanitizeId,
   sanitizeString,
   stripInlineDataUris,
 } from './_lib/http.mjs';
@@ -16,8 +29,8 @@ function cleanImages(images) {
   return images
     .filter((img) => img && typeof img === 'object')
     .slice(0, 12)
-    .map((img, i) => ({
-      id: sanitizeId(img.id) || `img-${i}`,
+    .map((img) => ({
+      id: typeof img.id === 'string' && isValidUuid(img.id.trim()) ? img.id.trim() : generateUuid(),
       angle: ['frontal', 'perfil', 'tres_quartos'].includes(img.angle) ? img.angle : 'frontal',
       url: stripInlineDataUris(sanitizeString(img.url, 1500)),
       fileName: sanitizeString(img.fileName, 200),
@@ -49,143 +62,258 @@ export async function handler(event) {
   }
 
   if (!isDatabaseConfigured()) {
-    return jsonResponse(503, { error: 'DATABASE_URL não configurada no ambiente.' });
+    return jsonResponse(503, {
+      ok: false,
+      configured: false,
+      error: 'DATABASE_URL não configurada no ambiente.',
+    });
   }
 
   const pool = getPool();
   if (!pool) {
-    return jsonResponse(503, { error: 'Pool PostgreSQL indisponível.' });
+    return jsonResponse(503, {
+      ok: false,
+      configured: false,
+      error: 'Pool PostgreSQL indisponível.',
+    });
   }
 
   try {
     await ensureSchema(pool);
+    const [charMeta, scenesMeta, assetsMeta] = await Promise.all([
+      getTableMeta(pool, 'characters'),
+      getTableMeta(pool, 'scenes'),
+      getTableMeta(pool, 'kinetik_assets'),
+    ]);
+
+    if (charMeta.columns.size === 0) {
+      return jsonResponse(500, {
+        ok: false,
+        error: 'Tabela public.characters não encontrada no banco de dados.',
+        code: '42P01',
+      });
+    }
 
     if (method === 'GET') {
-      const id = sanitizeId(getQueryParam(event, 'id'));
-      if (id) {
-        const res = await pool.query('SELECT * FROM characters WHERE id = $1', [id]);
-        if (res.rowCount === 0) {
-          return jsonResponse(404, { error: 'Personagem não encontrado.' });
+      const rawId = getQueryParam(event, 'id');
+      if (rawId) {
+        if (!isValidUuid(rawId)) {
+          return jsonResponse(400, {
+            ok: false,
+            error: 'Parâmetro id inválido. Informe um UUID válido.',
+            code: 'INVALID_UUID',
+          });
         }
-        return jsonResponse(200, { character: mapCharacterRow(res.rows[0]) });
+        const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
+        const res = await pool.query(
+          `SELECT * FROM public.characters WHERE id = $1${idCast}`,
+          [rawId]
+        );
+        if (res.rowCount === 0) {
+          return jsonResponse(404, { ok: false, error: 'Personagem não encontrado.' });
+        }
+        return jsonResponse(200, { ok: true, character: mapCharacterRow(res.rows[0]) });
       }
-      const res = await pool.query('SELECT * FROM characters ORDER BY created_at ASC');
-      return jsonResponse(200, { characters: res.rows.map(mapCharacterRow) });
+
+      const orderSql = buildOrderByClause(charMeta, [
+        ['created_at', 'ASC'],
+        ['name', 'ASC'],
+      ]);
+      const res = await pool.query(`SELECT * FROM public.characters ${orderSql}`);
+      return jsonResponse(200, { ok: true, characters: res.rows.map(mapCharacterRow) });
     }
 
     if (method === 'POST') {
       const parsed = parseJsonBody(event);
-      if (!parsed.ok) return jsonResponse(400, { error: parsed.error });
+      if (!parsed.ok) {
+        return jsonResponse(400, { ok: false, error: parsed.error, code: 'INVALID_JSON' });
+      }
       const body = parsed.data;
 
-      const id = sanitizeId(body.id) || `char-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const name = sanitizeString(body.name, 140) || 'Novo Personagem';
-      const role = sanitizeString(body.role, 240);
-      const physicalDescription = sanitizeString(body.physicalDescription ?? body.physical_description, 2500);
-      const stylePrompt = sanitizeString(body.stylePrompt ?? body.style_prompt, 2500);
-      const negativePrompt =
-        sanitizeString(body.negativePrompt ?? body.negative_prompt, 1000) || DEFAULT_NEGATIVE;
-      const images = cleanImages(body.images);
-      const voice = cleanVoice(body.voice);
+      const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+      if (rawId && !isValidUuid(rawId)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O campo id do personagem deve ser um UUID válido.',
+          code: 'INVALID_UUID',
+        });
+      }
+      const id = rawId || generateUuid();
 
-      const res = await pool.query(
-        `INSERT INTO characters (
-          id, name, role, physical_description, style_prompt, negative_prompt, images, voice, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, NOW(), NOW())
-        ON CONFLICT (id) DO UPDATE SET
-          name = EXCLUDED.name,
-          role = EXCLUDED.role,
-          physical_description = EXCLUDED.physical_description,
-          style_prompt = EXCLUDED.style_prompt,
-          negative_prompt = EXCLUDED.negative_prompt,
-          images = EXCLUDED.images,
-          voice = EXCLUDED.voice,
-          updated_at = NOW()
-        RETURNING *`,
-        [
-          id,
-          name,
-          role,
-          physicalDescription,
-          stylePrompt,
-          negativePrompt,
-          JSON.stringify(images),
-          JSON.stringify(voice),
-        ]
-      );
-      return jsonResponse(201, { character: mapCharacterRow(res.rows[0]) });
+      const name = sanitizeString(body.name, 140);
+      if (!name) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Informe o nome do personagem.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const record = {
+        id,
+        owner_type: 'character',
+        name,
+        role: sanitizeString(body.role, 240),
+        physical_description: sanitizeString(
+          body.physicalDescription ?? body.physical_description,
+          2500
+        ),
+        style_prompt: sanitizeString(body.stylePrompt ?? body.style_prompt, 2500),
+        negative_prompt:
+          sanitizeString(body.negativePrompt ?? body.negative_prompt, 1000) || DEFAULT_NEGATIVE,
+        images: cleanImages(body.images),
+        voice: cleanVoice(body.voice),
+      };
+
+      const upsert = buildUpsertQuery(charMeta, record, 'id');
+      const res = await pool.query(upsert.text, upsert.values);
+      return jsonResponse(201, { ok: true, character: mapCharacterRow(res.rows[0]) });
     }
 
     if (method === 'PUT') {
       const parsed = parseJsonBody(event);
-      if (!parsed.ok) return jsonResponse(400, { error: parsed.error });
+      if (!parsed.ok) {
+        return jsonResponse(400, { ok: false, error: parsed.error, code: 'INVALID_JSON' });
+      }
       const body = parsed.data;
-      const id = sanitizeId(body.id || getQueryParam(event, 'id'));
-      if (!id) {
-        return jsonResponse(400, { error: 'Informe o id do personagem para atualizar.' });
+      const rawId = String(body.id ?? getQueryParam(event, 'id') ?? '').trim();
+      if (!rawId) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Informe o id do personagem para atualizar.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      if (!isValidUuid(rawId)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O id do personagem deve ser um UUID válido.',
+          code: 'INVALID_UUID',
+        });
       }
 
-      const existing = await pool.query('SELECT * FROM characters WHERE id = $1', [id]);
+      const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
+      const existing = await pool.query(
+        `SELECT * FROM public.characters WHERE id = $1${idCast}`,
+        [rawId]
+      );
       if (existing.rowCount === 0) {
-        return jsonResponse(404, { error: 'Personagem não encontrado.' });
+        return jsonResponse(404, { ok: false, error: 'Personagem não encontrado.' });
       }
       const cur = existing.rows[0];
-      const name = body.name !== undefined ? sanitizeString(body.name, 140) || cur.name : cur.name;
-      const role = body.role !== undefined ? sanitizeString(body.role, 240) : cur.role;
-      const physicalDescription =
-        body.physicalDescription !== undefined || body.physical_description !== undefined
-          ? sanitizeString(body.physicalDescription ?? body.physical_description, 2500)
-          : cur.physical_description;
-      const stylePrompt =
-        body.stylePrompt !== undefined || body.style_prompt !== undefined
-          ? sanitizeString(body.stylePrompt ?? body.style_prompt, 2500)
-          : cur.style_prompt;
-      const negativePrompt =
-        body.negativePrompt !== undefined || body.negative_prompt !== undefined
-          ? sanitizeString(body.negativePrompt ?? body.negative_prompt, 1000) || DEFAULT_NEGATIVE
-          : cur.negative_prompt;
-      const images = body.images !== undefined ? cleanImages(body.images) : cur.images;
-      const voice =
-        body.voice !== undefined
-          ? cleanVoice({ ...(cur.voice || {}), ...(body.voice || {}) })
-          : cur.voice;
 
-      const updated = await pool.query(
-        `UPDATE characters
-         SET name = $2, role = $3, physical_description = $4, style_prompt = $5,
-             negative_prompt = $6, images = $7::jsonb, voice = $8::jsonb, updated_at = NOW()
-         WHERE id = $1
-         RETURNING *`,
-        [
-          id,
-          name,
-          role,
-          physicalDescription,
-          stylePrompt,
-          negativePrompt,
-          JSON.stringify(images),
-          JSON.stringify(voice),
-        ]
-      );
-      return jsonResponse(200, { character: mapCharacterRow(updated.rows[0]) });
+      const patch = {};
+      if (body.name !== undefined) patch.name = sanitizeString(body.name, 140) || cur.name;
+      if (body.role !== undefined) patch.role = sanitizeString(body.role, 240);
+      if (body.physicalDescription !== undefined || body.physical_description !== undefined) {
+        patch.physical_description = sanitizeString(
+          body.physicalDescription ?? body.physical_description,
+          2500
+        );
+      }
+      if (body.stylePrompt !== undefined || body.style_prompt !== undefined) {
+        patch.style_prompt = sanitizeString(body.stylePrompt ?? body.style_prompt, 2500);
+      }
+      if (body.negativePrompt !== undefined || body.negative_prompt !== undefined) {
+        patch.negative_prompt =
+          sanitizeString(body.negativePrompt ?? body.negative_prompt, 1000) || DEFAULT_NEGATIVE;
+      }
+      if (body.images !== undefined) patch.images = cleanImages(body.images);
+      if (body.voice !== undefined) {
+        patch.voice = cleanVoice({ ...(cur.voice || {}), ...(body.voice || {}) });
+      }
+      if (hasColumn(charMeta, 'owner_type') && !cur.owner_type) {
+        patch.owner_type = 'character';
+      }
+
+      const updateQuery = buildUpdateByIdQuery(charMeta, rawId, patch);
+      const updated = updateQuery
+        ? await pool.query(updateQuery.text, updateQuery.values)
+        : existing;
+
+      return jsonResponse(200, { ok: true, character: mapCharacterRow(updated.rows[0]) });
     }
 
     if (method === 'DELETE') {
       const parsed = parseJsonBody(event);
-      const id = sanitizeId(getQueryParam(event, 'id') || (parsed.ok ? parsed.data.id : ''));
-      if (!id) {
-        return jsonResponse(400, { error: 'Informe o id do personagem para excluir.' });
+      const rawId = String(
+        getQueryParam(event, 'id') || (parsed.ok ? parsed.data.id ?? '' : '')
+      ).trim();
+      if (!rawId) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Informe o id do personagem para excluir.',
+          code: 'VALIDATION_ERROR',
+        });
       }
-      const deleted = await pool.query('DELETE FROM characters WHERE id = $1 RETURNING id', [id]);
-      if (deleted.rowCount === 0) {
-        return jsonResponse(404, { error: 'Personagem não encontrado.' });
+      if (!isValidUuid(rawId)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O id do personagem deve ser um UUID válido.',
+          code: 'INVALID_UUID',
+        });
       }
-      return jsonResponse(200, { ok: true, id });
+
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+
+        // Desvincula referências de assets do personagem se owner_id existir
+        if (assetsMeta.columns.size > 0 && hasColumn(assetsMeta, 'owner_id')) {
+          const ownerIdCast = isUuidColumn(assetsMeta, 'owner_id') ? '::uuid' : '';
+          if (hasColumn(assetsMeta, 'owner_type')) {
+            await client.query(
+              `DELETE FROM public.kinetik_assets WHERE owner_type = 'character' AND owner_id = $1${ownerIdCast}`,
+              [rawId]
+            );
+          } else {
+            await client.query(
+              `DELETE FROM public.kinetik_assets WHERE owner_id = $1${ownerIdCast}`,
+              [rawId]
+            );
+          }
+        }
+
+        // Remove o personagem das cenas onde estiver vinculado (JSONB array)
+        if (
+          scenesMeta.columns.size > 0 &&
+          hasColumn(scenesMeta, 'character_ids') &&
+          scenesMeta.types.get('character_ids') === 'jsonb'
+        ) {
+          await client.query(
+            `UPDATE public.scenes
+             SET character_ids = COALESCE(
+               (SELECT jsonb_agg(elem) FROM jsonb_array_elements(character_ids) AS elem WHERE elem <> to_jsonb($1::text)),
+               '[]'::jsonb
+             )
+             WHERE character_ids @> to_jsonb(ARRAY[$1::text])`,
+            [rawId]
+          );
+        }
+
+        const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
+        const deleted = await client.query(
+          `DELETE FROM public.characters WHERE id = $1${idCast} RETURNING id`,
+          [rawId]
+        );
+        if (deleted.rowCount === 0) {
+          await client.query('ROLLBACK');
+          return jsonResponse(404, { ok: false, error: 'Personagem não encontrado.' });
+        }
+
+        await client.query('COMMIT');
+        return jsonResponse(200, { ok: true, id: String(deleted.rows[0].id) });
+      } catch (txErr) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
+      }
     }
 
     return methodNotAllowed(['GET', 'POST', 'PUT', 'DELETE']);
   } catch (err) {
-    console.error('[Aiven /api/characters] Erro:', err?.message || err);
-    return jsonResponse(500, { error: 'Falha ao processar personagens no PostgreSQL da Aiven.' });
+    console.error('[Aiven /api/characters] Erro:', err?.code || null, err?.message || err);
+    return dbErrorResponse(err, 'Falha ao processar personagens no PostgreSQL da Aiven.');
   }
 }

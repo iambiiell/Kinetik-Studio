@@ -27,6 +27,7 @@ interface SidebarProps {
   syncStatus: SyncStatus;
   syncHttpStatus: number | null;
   syncMessage: string;
+  pendingSyncCount: number;
   onRetrySync: () => void;
   onResetDemo: () => void;
   mobileOpen: boolean;
@@ -56,6 +57,7 @@ export function Sidebar({
   syncStatus,
   syncHttpStatus,
   syncMessage,
+  pendingSyncCount,
   onRetrySync,
   onResetDemo,
   mobileOpen,
@@ -228,6 +230,11 @@ export function Sidebar({
           <div className="min-w-0 flex-1">
             <div className={`font-medium truncate ${syncMeta.textClass}`}>{syncMeta.label}</div>
             <div className="text-slate-500 truncate">{syncMessage}</div>
+            {pendingSyncCount > 0 && (
+              <div className="mt-0.5 text-[10px] font-medium text-amber-400 truncate">
+                Pendente de sync ({pendingSyncCount})
+              </div>
+            )}
           </div>
           {syncStatus !== 'sincronizando' && (
             <RefreshCw className="h-3 w-3 mt-1 shrink-0 text-slate-600 group-hover:text-slate-300 transition-colors" />
