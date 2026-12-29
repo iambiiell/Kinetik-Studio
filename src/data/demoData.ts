@@ -1,0 +1,218 @@
+import type { StudioDatabaseState } from '../types/studio';
+
+export const DEMO_ASSETS = {
+  helenaFront: '/src/assets/images/char_helena_front_1798517127615.jpg',
+  rafaelFront: '/src/assets/images/char_rafael_front_1798517128647.jpg',
+  sceneObservatory: '/src/assets/images/scene_observatory_twilight_1798517128744.jpg',
+  sceneControlRoom: '/src/assets/images/scene_control_room_1798517129557.jpg',
+  sceneStarfield: '/src/assets/images/scene_starfield_terrace_1798517130458.jpg',
+};
+
+export function formatTimecode(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+  }
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
+
+export function formatDurationReadable(totalSeconds: number): string {
+  const safe = Math.max(0, Math.round(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+  }
+  return `${seconds}s`;
+}
+
+export function formatSrtTimestamp(seconds: number): string {
+  const ms = Math.max(0, Math.round(seconds * 1000));
+  const hrs = Math.floor(ms / 3600000);
+  const mins = Math.floor((ms % 3600000) / 60000);
+  const secs = Math.floor((ms % 60000) / 1000);
+  const remMs = ms % 1000;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const pad3 = (n: number) => String(n).padStart(3, '0');
+  return `${pad2(hrs)}:${pad2(mins)}:${pad2(secs)},${pad3(remMs)}`;
+}
+
+export function computeProjectDuration(scenes: { durationSec: number }[]): number {
+  return scenes.reduce((acc, s) => acc + (Number.isFinite(s.durationSec) ? s.durationSec : 0), 0);
+}
+
+export function createInitialDemoState(): StudioDatabaseState {
+  const now = new Date().toISOString();
+
+  return {
+    version: 1,
+    activeProjectId: 'proj-observatorio-01',
+    simulateFailureMode: false,
+    providerSettings: {
+      ttsAdapter: 'mock_tts',
+      videoAdapter: 'mock_video',
+      lipSyncAdapter: 'mock_lipsync',
+    },
+    characters: [
+      {
+        id: 'char-helena',
+        name: 'Dra. Helena Vasconcelos',
+        role: 'Astrofísica e narradora principal',
+        physicalDescription:
+          'Mulher brasileira no final dos 30 anos, cabelos escuros ondulados na altura dos ombros, olhar sereno e confiante, traços naturais, pele morena clara.',
+        stylePrompt:
+          'Jaqueta técnica azul-marinho minimalista sobre gola alta grafite, fotografia documental Leica 50mm, luz de contorno âmbar quente sobre fundo ardósia escuro.',
+        negativePrompt:
+          'sem texto na tela, sem marca d’água, sem legendas embutidas, sem distorção facial, sem mãos deformadas',
+        images: [
+          {
+            id: 'img-helena-1',
+            angle: 'frontal',
+            url: DEMO_ASSETS.helenaFront,
+            fileName: 'helena_frontal_estudio.jpg',
+          },
+        ],
+        voice: {
+          voiceId: 'v_helena_br_doc_01',
+          fileName: 'helena_referencia_limpa.wav',
+          durationSec: 4.5,
+          notes: 'Tom calmo, dicção firme de documentário científico em português brasileiro.',
+        },
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'char-rafael',
+        name: 'Rafael Nogueira',
+        role: 'Engenheiro de som e documentarista',
+        physicalDescription:
+          'Homem brasileiro no início dos 40 anos, barba aparada com discretos fios grisalhos, óculos de armação tartaruga escura, expressão reflexiva.',
+        stylePrompt:
+          'Suéter de tricô grafite texturizado, iluminação cinematográfica azul profunda com leve contra-luz dourada, lente anamórfica 50mm, textura de filme 35mm.',
+        negativePrompt:
+          'sem texto na tela, sem marca d’água, sem legendas embutidas, sem aparência plástica, sem ruído excessivo',
+        images: [
+          {
+            id: 'img-rafael-1',
+            angle: 'frontal',
+            url: DEMO_ASSETS.rafaelFront,
+            fileName: 'rafael_frontal_estudio.jpg',
+          },
+        ],
+        voice: {
+          voiceId: 'v_rafael_br_narr_02',
+          fileName: 'rafael_amostra_microfone.wav',
+          durationSec: 4.2,
+          notes: 'Voz grave e próxima, ritmo pausado para reflexões técnicas.',
+        },
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    projects: [
+      {
+        id: 'proj-observatorio-01',
+        title: 'Crônicas do Observatório',
+        synopsis:
+          'Minidocumentário sobre as madrugadas de observação astronômica no topo da serra, combinando narração vocal clonada e continuidade cinematográfica.',
+        format: '16:9',
+        createdAt: now,
+        updatedAt: now,
+        exportSettings: {
+          resolution: '1920x1080',
+          fps: 24,
+          quality: 'alta',
+          bitrateMbps: 16,
+          container: 'mp4',
+          codec: 'h264',
+          audioCodec: 'aac',
+          fastStart: true,
+          includeSubtitles: true,
+          subtitleMode: 'sidecar_srt',
+          soundtrack: {
+            enabled: true,
+            fileName: 'horizonte_noturno_trilha.wav',
+            volume: 28,
+            duckingUnderVoice: true,
+          },
+        },
+        scenes: [
+          {
+            id: 'scene-01',
+            title: 'Abertura na Serra',
+            characterIds: ['char-helena'],
+            dialogue:
+              'Quando as nuvens finalmente se acomodam abaixo do cume, o silêncio da serra revela mais do que qualquer mapa estelar.',
+            visualPrompt:
+              'Plano aberto cinematográfico da cúpula do observatório moderno ao crepúsculo azul profundo, névoa deslizando entre as montanhas e luz âmbar quente atravessando as janelas de vidro.',
+            durationSec: 10,
+            framing: 'plano_aberto',
+            transition: 'fade',
+            order: 0,
+            assets: {
+              audioStatus: 'pronto',
+              videoStatus: 'pronto',
+              overallStatus: 'pronto',
+              videoThumbnailUrl: DEMO_ASSETS.sceneObservatory,
+              lipSyncEnabled: false,
+              progress: 100,
+              updatedAt: now,
+            },
+          },
+          {
+            id: 'scene-02',
+            title: 'Caderno de Telemetria',
+            characterIds: ['char-helena', 'char-rafael'],
+            dialogue:
+              'Cada sequência registrada aqui dura poucos segundos na captura, mas juntas elas reconstroem horas inteiras de história do céu.',
+            visualPrompt:
+              'Plano médio dentro da sala de controle minimalista do observatório à noite, mesa escura iluminada por luminária âmbar enquanto a silhueta do telescópio aparece através da vidraça.',
+            durationSec: 12,
+            framing: 'plano_medio',
+            transition: 'fade',
+            order: 1,
+            assets: {
+              audioStatus: 'pronto',
+              videoStatus: 'pronto',
+              overallStatus: 'pronto',
+              videoThumbnailUrl: DEMO_ASSETS.sceneControlRoom,
+              lipSyncEnabled: true,
+              progress: 100,
+              updatedAt: now,
+            },
+          },
+          {
+            id: 'scene-03',
+            title: 'O Horizonte Estrelado',
+            characterIds: ['char-rafael'],
+            dialogue:
+              'Antes do amanhecer, basta olhar para o horizonte para lembrar por que continuamos apontando nossas lentes para longe.',
+            visualPrompt:
+              'Plano aberto do terraço de concreto e vidro do observatório sob um céu repleto de estrelas, silhuetas das montanhas em azul noturno e reflexo dourado suave no corrimão.',
+            durationSec: 9,
+            framing: 'plano_aberto',
+            transition: 'corte_seco',
+            order: 2,
+            assets: {
+              audioStatus: 'pendente',
+              videoStatus: 'pronto',
+              overallStatus: 'pendente',
+              videoThumbnailUrl: DEMO_ASSETS.sceneStarfield,
+              lipSyncEnabled: false,
+              progress: 50,
+              updatedAt: now,
+            },
+          },
+        ],
+      },
+    ],
+  };
+}

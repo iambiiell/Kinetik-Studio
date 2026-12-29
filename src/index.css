@@ -1,0 +1,103 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --color-studio-canvas: #090e18;
+  --color-studio-surface: #0f1726;
+  --color-studio-elevated: #141f33;
+  --color-studio-border: #1f2e47;
+  --color-studio-cobalt: #2563eb;
+  --color-studio-amber: #f59e0b;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #090e18;
+    color: #e6ecf5;
+    font-family: var(--font-sans);
+    letter-spacing: 0.005em;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom studio scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0b111e;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #23334e;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #31476b;
+}
+
+/* Subtle Ken Burns motion for timeline preview */
+@keyframes kenburns-wide {
+  0% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.06) translate3d(-0.8%, -0.4%, 0);
+  }
+}
+
+@keyframes kenburns-medium {
+  0% {
+    transform: scale(1.04) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.11) translate3d(0.6%, -0.5%, 0);
+  }
+}
+
+@keyframes kenburns-closeup {
+  0% {
+    transform: scale(1.14) translate3d(0, -1%, 0);
+  }
+  100% {
+    transform: scale(1.22) translate3d(0, -1.8%, 0);
+  }
+}
+
+.preview-motion-wide {
+  animation: kenburns-wide 12s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.preview-motion-medium {
+  animation: kenburns-medium 12s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.preview-motion-closeup {
+  animation: kenburns-closeup 12s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-motion-wide,
+  .preview-motion-medium,
+  .preview-motion-closeup {
+    animation: none !important;
+  }
+}

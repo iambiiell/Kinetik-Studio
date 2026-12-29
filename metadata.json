@@ -1,0 +1,6 @@
+{
+  "name": "Kinetik Studio",
+  "description": "Estúdio de geração de vídeos de IA sem limite de duração, com consistência de personagens, clonagem de voz, timeline por cenas e exportação em MP4.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
