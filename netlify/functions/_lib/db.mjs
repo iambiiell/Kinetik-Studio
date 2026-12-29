@@ -10,6 +10,36 @@ export function isDatabaseConfigured() {
   return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
 }
 
+function buildPoolConfig(rawConnectionString) {
+  let cleanConnectionString = rawConnectionString;
+  let requiresSsl = /sslmode=(require|verify-ca|verify-full|no-verify|prefer)/i.test(
+    rawConnectionString
+  );
+
+  try {
+    const parsed = new URL(rawConnectionString);
+    const sslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+    if (['require', 'verify-ca', 'verify-full', 'no-verify', 'prefer'].includes(sslMode)) {
+      requiresSsl = true;
+      // Evita que o pg-connection-string sobrescreva ssl: { rejectUnauthorized: false }
+      parsed.searchParams.delete('sslmode');
+      cleanConnectionString = parsed.toString();
+    } else if (parsed.hostname.endsWith('.aivencloud.com')) {
+      requiresSsl = true;
+    }
+  } catch {
+    // Mantém connectionString original caso não seja parseável por URL
+  }
+
+  return {
+    connectionString: cleanConnectionString,
+    ssl: requiresSsl ? { rejectUnauthorized: false } : undefined,
+    max: 5,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 8_000,
+  };
+}
+
 export function getPool() {
   const connectionString = process.env.DATABASE_URL ? process.env.DATABASE_URL.trim() : '';
   if (!connectionString) {
@@ -21,13 +51,7 @@ export function getPool() {
       poolInstance.end().catch(() => {});
     }
     poolConnectionUrl = connectionString;
-    poolInstance = new Pool({
-      connectionString,
-      ssl: { rejectUnauthorized: false },
-      max: 5,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 8_000,
-    });
+    poolInstance = new Pool(buildPoolConfig(connectionString));
     schemaPromise = null;
   }
 

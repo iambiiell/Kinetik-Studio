@@ -25,6 +25,7 @@ interface SidebarProps {
   activeJobsCount: number;
   charactersCount: number;
   syncStatus: SyncStatus;
+  syncHttpStatus: number | null;
   syncMessage: string;
   onRetrySync: () => void;
   onResetDemo: () => void;
@@ -53,6 +54,7 @@ export function Sidebar({
   activeJobsCount,
   charactersCount,
   syncStatus,
+  syncHttpStatus,
   syncMessage,
   onRetrySync,
   onResetDemo,
@@ -78,13 +80,19 @@ export function Sidebar({
           }
         : syncStatus === 'erro'
           ? {
-              label: 'Erro de sincronização',
+              label:
+                syncHttpStatus && syncHttpStatus > 0
+                  ? `Erro de sincronização (HTTP ${syncHttpStatus})`
+                  : 'Erro de sincronização',
               icon: AlertCircle,
               iconClass: 'text-rose-400',
               textClass: 'text-rose-300',
             }
           : {
-              label: 'Modo local',
+              label:
+                syncHttpStatus && syncHttpStatus > 0
+                  ? `Modo local (HTTP ${syncHttpStatus})`
+                  : 'Modo local',
               icon: CloudOff,
               iconClass: 'text-amber-400',
               textClass: 'text-amber-300',

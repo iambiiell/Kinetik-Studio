@@ -55,7 +55,8 @@ export function useStudioStore() {
   const [jobs, setJobs] = useState<RenderJob[]>([]);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('sincronizando');
-  const [syncMessage, setSyncMessage] = useState<string>('Verificando conexão com o Aiven...');
+  const [syncHttpStatus, setSyncHttpStatus] = useState<number | null>(null);
+  const [syncMessage, setSyncMessage] = useState<string>('Verificando rotas /api/*...');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const providers = useMemo(() => createProviders(), []);
@@ -101,21 +102,33 @@ export function useStudioStore() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const markWriteResult = useCallback((ok: boolean, error?: string, unconfiguredOrOffline?: boolean) => {
-    if (ok) {
-      setSyncStatus('conectado');
-      setSyncMessage('Sincronizado com PostgreSQL da Aiven');
-      setLastSyncedAt(new Date().toISOString());
-      return;
-    }
-    if (unconfiguredOrOffline) {
-      setSyncStatus('local');
-      setSyncMessage(error || 'Backend indisponível — alterações mantidas apenas nesta sessão.');
-      return;
-    }
-    setSyncStatus('erro');
-    setSyncMessage(error || 'Erro ao sincronizar alteração com o Aiven.');
-  }, []);
+  const markWriteResult = useCallback(
+    (ok: boolean, error?: string, unconfiguredOrOffline?: boolean, status?: number) => {
+      setSyncHttpStatus(typeof status === 'number' ? status : ok ? 200 : null);
+      if (ok) {
+        setSyncStatus('conectado');
+        setSyncMessage('Sincronizado via /api/* com o Aiven');
+        setLastSyncedAt(new Date().toISOString());
+        return;
+      }
+      if (unconfiguredOrOffline) {
+        setSyncStatus('local');
+        setSyncMessage(
+          status && status > 0
+            ? `HTTP ${status} · ${error || 'Modo local ativo.'}`
+            : error || 'Servidor offline — alterações mantidas em memória.'
+        );
+        return;
+      }
+      setSyncStatus('erro');
+      setSyncMessage(
+        status && status > 0
+          ? `HTTP ${status} · ${error || 'Falha ao sincronizar alteração.'}`
+          : error || 'Erro ao sincronizar alteração com /api/*.'
+      );
+    },
+    []
+  );
 
   const scheduleDebouncedSync = useCallback((key: string, fn: () => Promise<void>, delayMs = 450) => {
     const prev = debounceTimersRef.current.get(key);
@@ -129,69 +142,105 @@ export function useStudioStore() {
     debounceTimersRef.current.set(key, timer);
   }, []);
 
-  const hydrateFromAiven = useCallback(async () => {
-    setSyncStatus('sincronizando');
-    setSyncMessage('Conectando ao PostgreSQL da Aiven...');
+  const hydrateFromAiven = useCallback(
+    async (manual = false) => {
+      setSyncStatus('sincronizando');
+      setSyncHttpStatus(null);
+      setSyncMessage('Chamando /api/health...');
 
-    const health = await aivenSync.checkHealth();
-    if (!health.ok) {
-      if (!health.configured) {
-        setSyncStatus('local');
-        setSyncMessage('DATABASE_URL ausente ou servidor offline — operando em memória.');
-      } else {
-        setSyncStatus('erro');
-        setSyncMessage(health.error || 'Falha ao conectar ao banco da Aiven.');
+      const health = await aivenSync.checkHealth();
+      if (!health.ok) {
+        setSyncHttpStatus(health.status);
+        if (!health.configured) {
+          const msg =
+            health.status > 0
+              ? `HTTP ${health.status} · Modo local ativo (sem gravação em localStorage).`
+              : `${health.error || 'Servidor /api/* indisponível.'} Modo local ativo.`;
+          setSyncStatus('local');
+          setSyncMessage(msg);
+          if (manual) {
+            notify(msg, 'info');
+          }
+        } else {
+          const msg =
+            health.status > 0
+              ? `HTTP ${health.status} · ${health.error || 'Falha em /api/health.'}`
+              : health.error || 'Falha em /api/health.';
+          setSyncStatus('erro');
+          setSyncMessage(msg);
+          if (manual) {
+            notify(`Erro de sincronização (${health.status > 0 ? `HTTP ${health.status}` : 'Rede'}).`, 'error');
+          }
+        }
+        return;
       }
-      return;
-    }
 
-    const [projRes, charRes] = await Promise.all([
-      aivenSync.fetchProjects(),
-      aivenSync.fetchCharacters(),
-    ]);
+      const [projRes, charRes] = await Promise.all([
+        aivenSync.fetchProjects(),
+        aivenSync.fetchCharacters(),
+      ]);
 
-    if (!projRes.ok || !charRes.ok) {
-      const err = projRes.error || charRes.error || 'Falha ao carregar dados do Aiven.';
-      setSyncStatus(projRes.offline || projRes.unconfigured ? 'local' : 'erro');
-      setSyncMessage(err);
-      return;
-    }
+      if (!projRes.ok || !charRes.ok) {
+        const failed = !projRes.ok ? projRes : charRes;
+        const statusCode = failed.status;
+        setSyncHttpStatus(statusCode);
+        const msg =
+          statusCode > 0
+            ? `HTTP ${statusCode} · ${failed.error || 'Falha ao ler dados em /api/*.'}`
+            : failed.error || 'Falha ao carregar dados de /api/*.';
+        setSyncStatus(failed.offline || failed.unconfigured ? 'local' : 'erro');
+        setSyncMessage(msg);
+        if (manual) {
+          notify(msg, failed.offline || failed.unconfigured ? 'info' : 'error');
+        }
+        return;
+      }
 
-    let remoteProjects = projRes.data?.projects ?? [];
-    let remoteCharacters = charRes.data?.characters ?? [];
+      let remoteProjects = projRes.data?.projects ?? [];
+      let remoteCharacters = charRes.data?.characters ?? [];
 
-    // Caso o banco esteja vazio na primeira conexão, popula com o projeto de demonstração
-    if (remoteProjects.length === 0 && remoteCharacters.length === 0) {
-      const seeded = createInitialDemoState();
-      await Promise.all(seeded.characters.map((c) => aivenSync.upsertCharacter(c)));
-      await Promise.all(seeded.projects.map((p) => aivenSync.createProject(p)));
-      remoteProjects = seeded.projects;
-      remoteCharacters = seeded.characters;
-    }
+      // Caso o banco esteja vazio na primeira conexão, popula com o projeto de demonstração
+      if (remoteProjects.length === 0 && remoteCharacters.length === 0) {
+        const seeded = createInitialDemoState();
+        await Promise.all(seeded.characters.map((c) => aivenSync.upsertCharacter(c)));
+        await Promise.all(seeded.projects.map((p) => aivenSync.createProject(p)));
+        remoteProjects = seeded.projects;
+        remoteCharacters = seeded.characters;
+      }
 
-    const prefs = loadPreferences();
-    const resolvedActiveId =
-      remoteProjects.find((p) => p.id === prefs.activeProjectId)?.id ??
-      remoteProjects[0]?.id ??
-      null;
+      const prefs = loadPreferences();
+      const resolvedActiveId =
+        remoteProjects.find((p) => p.id === prefs.activeProjectId)?.id ??
+        remoteProjects[0]?.id ??
+        null;
 
-    setState((prev) => ({
-      ...prev,
-      projects: remoteProjects,
-      characters: remoteCharacters,
-      activeProjectId: resolvedActiveId,
-    }));
-    setSyncStatus('conectado');
-    setSyncMessage(
-      health.latencyMs !== undefined
-        ? `PostgreSQL da Aiven ativo (${health.latencyMs}ms)`
-        : 'Sincronizado com PostgreSQL da Aiven'
-    );
-    setLastSyncedAt(new Date().toISOString());
-  }, []);
+      setState((prev) => ({
+        ...prev,
+        projects: remoteProjects,
+        characters: remoteCharacters,
+        activeProjectId: resolvedActiveId,
+      }));
+      setSyncStatus('conectado');
+      setSyncHttpStatus(health.status || 200);
+      setSyncMessage(
+        health.latencyMs !== undefined
+          ? `HTTP ${health.status || 200} · Aiven ativo (${health.latencyMs}ms)`
+          : `HTTP ${health.status || 200} · Sincronizado com o Aiven`
+      );
+      setLastSyncedAt(new Date().toISOString());
+      if (manual) {
+        notify('Sincronizado com o Aiven via /api/*.', 'success');
+      }
+    },
+    [notify]
+  );
 
   useEffect(() => {
-    void hydrateFromAiven();
+    void hydrateFromAiven(false);
+  }, [hydrateFromAiven]);
+
+  const retrySync = useCallback(() => {
+    void hydrateFromAiven(true);
   }, [hydrateFromAiven]);
 
   const activeProject = useMemo(() => {
@@ -274,7 +323,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.createProject(newProject).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
       return newProject;
@@ -313,7 +362,7 @@ export function useStudioStore() {
           format: current.format,
           exportSettings: current.exportSettings,
         });
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
       });
     },
     [markWriteResult, scheduleDebouncedSync]
@@ -349,7 +398,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.createProject(copy).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
     },
@@ -372,7 +421,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.deleteProject(projectId).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
     },
@@ -406,7 +455,7 @@ export function useStudioStore() {
         const res = await aivenSync.updateProject(projectId, {
           exportSettings: current.exportSettings,
         });
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
       });
     },
     [markWriteResult, scheduleDebouncedSync]
@@ -438,7 +487,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.upsertCharacter(newChar).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
       return newChar;
@@ -466,7 +515,7 @@ export function useStudioStore() {
         const current = stateRef.current.characters.find((c) => c.id === characterId);
         if (!current) return;
         const res = await aivenSync.updateCharacter(characterId, current);
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
       });
     },
     [markWriteResult, scheduleDebouncedSync]
@@ -489,7 +538,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.deleteCharacter(characterId).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
     },
@@ -551,7 +600,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.upsertScene(projectId, newScene).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
       return newScene;
@@ -608,7 +657,7 @@ export function useStudioStore() {
         const scene = proj?.scenes.find((s) => s.id === sceneId);
         if (!scene) return;
         const res = await aivenSync.updateScene(projectId, sceneId, scene);
-        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
       });
     },
     [markWriteResult, scheduleDebouncedSync]
@@ -652,7 +701,7 @@ export function useStudioStore() {
           if (res.ok && orderedIds.length > 0) {
             await aivenSync.reorderScenes(projectId, orderedIds);
           }
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
     },
@@ -676,7 +725,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.deleteScene(sceneId).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
     },
@@ -706,7 +755,7 @@ export function useStudioStore() {
 
       if (syncStatusRef.current === 'conectado') {
         void aivenSync.reorderScenes(projectId, orderedSceneIds).then((res) => {
-          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
         });
       }
     },
@@ -859,7 +908,9 @@ export function useStudioStore() {
                 ),
               }));
               if (syncStatusRef.current === 'conectado') {
-                void aivenSync.updateCharacter(leadChar.id, { voice: updatedVoice });
+                void aivenSync.updateCharacter(leadChar.id, { voice: updatedVoice }).then((res) => {
+                  markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+                });
               }
               notify(
                 `Voz gerada automaticamente para ${leadChar.name} e salva como "${ttsRes.voiceIdUsed}".`,
@@ -942,7 +993,9 @@ export function useStudioStore() {
         };
         patchSceneAssets(projectId, sceneId, finalAssets);
         if (syncStatusRef.current === 'conectado') {
-          void aivenSync.updateScene(projectId, sceneId, { assets: finalAssets });
+          void aivenSync.updateScene(projectId, sceneId, { assets: finalAssets }).then((res) => {
+            markWriteResult(res.ok, res.error, res.offline || res.unconfigured, res.status);
+          });
         }
         notify(`"${scene.title}" renderizada (${target}).`, 'success');
       } catch (err) {
@@ -983,7 +1036,7 @@ export function useStudioStore() {
         controllersRef.current.delete(jobId);
       }
     },
-    [notify, patchSceneAssets, providers, updateJob]
+    [markWriteResult, notify, patchSceneAssets, providers, updateJob]
   );
 
   const enqueueAllProjectScenes = useCallback(
@@ -1051,7 +1104,7 @@ export function useStudioStore() {
         ...seeded.projects.map((p) => aivenSync.createProject(p)),
       ]).then((results) => {
         const failed = results.find((r) => !r.ok);
-        markWriteResult(!failed, failed?.error, failed?.offline || failed?.unconfigured);
+        markWriteResult(!failed, failed?.error, failed?.offline || failed?.unconfigured, failed?.status);
       });
     }
     notify('Projeto de demonstração restaurado.', 'info');
@@ -1069,9 +1122,10 @@ export function useStudioStore() {
     activeJobsCount,
     toasts,
     syncStatus,
+    syncHttpStatus,
     syncMessage,
     lastSyncedAt,
-    retrySync: hydrateFromAiven,
+    retrySync,
     dismissToast,
     setActiveProjectId,
     createProject,

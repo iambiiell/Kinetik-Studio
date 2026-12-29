@@ -5,6 +5,7 @@ export type SyncStatus = 'sincronizando' | 'conectado' | 'local' | 'erro';
 export interface SyncHealthResult {
   ok: boolean;
   configured: boolean;
+  status: number;
   latencyMs?: number;
   serverTime?: string | null;
   error?: string;
@@ -89,11 +90,14 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<ApiResult<
       const errorMsg =
         typeof json?.error === 'string'
           ? json.error
-          : `Falha HTTP ${response.status} ao acessar ${url}.`;
+          : response.statusText
+            ? `HTTP ${response.status} ${response.statusText}`
+            : `Falha HTTP ${response.status} ao acessar ${url}.`;
       return {
         ok: false,
         status: response.status,
-        unconfigured: response.status === 503 || response.status === 404,
+        data: (json ?? undefined) as T | undefined,
+        unconfigured: response.status === 503 && json?.configured === false,
         error: errorMsg,
       };
     }
@@ -132,23 +136,35 @@ export const aivenSync = {
       return {
         ok: true,
         configured: true,
+        status: res.status,
         latencyMs: res.data.latencyMs,
         serverTime: res.data.serverTime ?? null,
       };
     }
 
-    if (res.unconfigured || res.offline) {
+    if (res.offline) {
       return {
         ok: false,
         configured: false,
-        error: res.error || 'Banco Aiven não configurado; operando em modo local.',
+        status: res.status,
+        error: res.error || 'Servidor /api/* indisponível — modo local ativo.',
+      };
+    }
+
+    if (res.unconfigured) {
+      return {
+        ok: false,
+        configured: false,
+        status: res.status,
+        error: res.error || 'Banco não configurado no servidor — modo local ativo.',
       };
     }
 
     return {
       ok: false,
       configured: true,
-      error: res.error || 'Erro ao verificar conexão com o PostgreSQL da Aiven.',
+      status: res.status,
+      error: res.error || `Falha HTTP ${res.status} ao verificar /api/health.`,
     };
   },
 

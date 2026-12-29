@@ -72,6 +72,7 @@ export default function App() {
         activeJobsCount={store.activeJobsCount}
         charactersCount={store.state.characters.length}
         syncStatus={store.syncStatus}
+        syncHttpStatus={store.syncHttpStatus}
         syncMessage={store.syncMessage}
         onRetrySync={store.retrySync}
         onResetDemo={store.resetDemoData}

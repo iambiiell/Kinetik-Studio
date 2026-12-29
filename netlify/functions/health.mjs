@@ -41,12 +41,17 @@ export async function handler(event) {
       latencyMs: Date.now() - startedAt,
     });
   } catch (err) {
-    console.error('[Aiven /api/health] Erro de conexão:', err?.message || err);
+    const rawMsg = typeof err?.message === 'string' ? err.message : String(err);
+    const pgMessage = rawMsg.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[DATABASE_URL]');
+    const pgCode = err?.code ?? null;
+    console.error('[Aiven /api/health] Erro de conexão:', pgCode, pgMessage);
     return jsonResponse(500, {
       ok: false,
       configured: true,
       database: 'aiven_postgres',
       error: 'Falha ao conectar ao banco PostgreSQL da Aiven.',
+      pgCode,
+      pgMessage,
     });
   }
 }
