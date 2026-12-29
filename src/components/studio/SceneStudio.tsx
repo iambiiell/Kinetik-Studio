@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Clapperboard,
   Copy,
+  FileText,
   Film,
   GripVertical,
   Layers,
@@ -18,6 +19,12 @@ import {
   formatTimecode,
 } from '../../data/demoData';
 import { getOrCreateDemoAudioUrl } from '../../services/audio/sampleAudio';
+import { buildVoiceRequest } from '../../services/providers/voiceBuilder';
+import {
+  computeDurationFromTimeRange,
+  parsePlanBlock,
+  SAMPLE_PLAN_BLOCK,
+} from '../../services/script/parsePlanBlock';
 import type {
   Character,
   RenderTarget,
@@ -42,6 +49,7 @@ interface SceneStudioProps {
   onRenderScene: (projectId: string, sceneId: string, target: RenderTarget) => void;
   onRenderAllScenes: (projectId: string) => void;
   onGoToQueue: () => void;
+  onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export function SceneStudio({
@@ -55,6 +63,7 @@ export function SceneStudio({
   onRenderScene,
   onRenderAllScenes,
   onGoToQueue,
+  onNotify,
 }: SceneStudioProps) {
   const orderedScenes = useMemo(
     () => [...project.scenes].sort((a, b) => a.order - b.order),
@@ -66,6 +75,8 @@ export function SceneStudio({
   );
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [planBlockText, setPlanBlockText] = useState('');
+  const [lastParseSummary, setLastParseSummary] = useState<string | null>(null);
 
   useEffect(() => {
     if (!selectedSceneId && orderedScenes.length > 0) {
@@ -82,8 +93,26 @@ export function SceneStudio({
 
   const totalDuration = useMemo(() => computeProjectDuration(orderedScenes), [orderedScenes]);
 
+  useEffect(() => {
+    setLastParseSummary(null);
+  }, [selectedSceneId]);
+
+  const leadCharacter = useMemo(() => {
+    if (!selectedScene) return undefined;
+    return characters.find((c) => selectedScene.characterIds.includes(c.id));
+  }, [characters, selectedScene]);
+
+  const voicePreview = useMemo(() => {
+    if (!selectedScene) return null;
+    return buildVoiceRequest({
+      scene: selectedScene,
+      character: leadCharacter,
+      textOverride: selectedScene.dialogueText || selectedScene.dialogue,
+    });
+  }, [selectedScene, leadCharacter]);
+
   const sceneAudioUrl = useMemo(() => {
-    if (!selectedScene) return '';
+    if (!selectedScene || !selectedScene.hasDialogue) return '';
     if (selectedScene.assets.audioUrl) return selectedScene.assets.audioUrl;
     if (selectedScene.assets.audioStatus === 'pronto') {
       const lead = selectedScene.characterIds[0];
@@ -95,6 +124,44 @@ export function SceneStudio({
     }
     return '';
   }, [selectedScene]);
+
+  const applyParsedBlock = (raw: string) => {
+    if (!selectedScene) return;
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      onNotify('Cole um bloco completo do plano antes de separar os campos.', 'info');
+      return;
+    }
+
+    const parsed = parsePlanBlock(trimmed);
+    const patch: Partial<Scene> = {
+      hasDialogue: parsed.hasDialogue,
+      dialogueText: parsed.dialogueText,
+      dialogue: parsed.hasDialogue ? parsed.dialogueText : '',
+    };
+
+    if (parsed.shotCode) patch.shotCode = parsed.shotCode;
+    if (parsed.timeRange) patch.timeRange = parsed.timeRange;
+    if (parsed.durationSec !== undefined) patch.durationSec = parsed.durationSec;
+    if (parsed.cameraAction !== undefined) patch.cameraAction = parsed.cameraAction;
+    if (parsed.audioSfxMusic !== undefined) patch.audioSfxMusic = parsed.audioSfxMusic;
+    if (parsed.promptDirection !== undefined) {
+      patch.promptDirection = parsed.promptDirection;
+      patch.visualPrompt = parsed.promptDirection;
+    }
+
+    onUpdateScene(project.id, selectedScene.id, patch);
+
+    const summaryParts = [
+      parsed.shotCode || selectedScene.shotCode,
+      parsed.timeRange || selectedScene.timeRange,
+      parsed.durationSec ? `${parsed.durationSec}s` : null,
+      parsed.hasDialogue ? 'Com diálogo' : 'Sem diálogo',
+    ].filter(Boolean);
+    const summary = `Campos separados: ${summaryParts.join(' · ')}`;
+    setLastParseSummary(summary);
+    onNotify(summary, 'success');
+  };
 
   const moveSceneByOffset = (sceneId: string, offset: -1 | 1) => {
     const ids = orderedScenes.map((s) => s.id);
@@ -265,7 +332,7 @@ export function SceneStudio({
                       </div>
 
                       <div className="text-xs font-medium text-slate-100 truncate">
-                        {idx + 1}. {scene.title}
+                        {scene.shotCode || `Plano 1.${idx + 1}`} · {scene.title}
                       </div>
 
                       <div className="mt-1 flex items-center justify-between gap-1">
@@ -299,9 +366,11 @@ export function SceneStudio({
               <div className="flex items-start justify-between gap-3 border-b border-[#1A273D] pb-4">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 text-xs text-slate-400 mb-1.5">
-                    <span className="font-mono tabular-nums">
-                      Cena {String(selectedScene.order + 1).padStart(2, '0')}
+                    <span className="font-mono tabular-nums text-amber-400/90">
+                      {selectedScene.shotCode || `Plano 1.${selectedScene.order + 1}`}
                     </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">{selectedScene.timeRange}</span>
                     <span aria-hidden="true">·</span>
                     <StatusLabel status={selectedScene.assets.overallStatus} compact />
                   </div>
@@ -396,63 +465,221 @@ export function SceneStudio({
                 )}
               </div>
 
-              {/* Texto da fala / narração */}
-              <div>
-                <label htmlFor="scene-dialogue" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Fala / narração (enviada ao ttsProvider)
-                </label>
-                <textarea
-                  id="scene-dialogue"
-                  rows={3}
-                  value={selectedScene.dialogue}
-                  onChange={(e) =>
-                    onUpdateScene(project.id, selectedScene.id, { dialogue: e.target.value })
-                  }
-                  placeholder="Digite o texto falado nesta cena para clonagem de voz e legenda automática..."
-                  className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
-                />
-              </div>
-
-              {/* Prompt visual / ação da câmera */}
-              <div>
-                <label htmlFor="scene-visual-prompt" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Prompt visual e ação de câmera
-                </label>
-                <textarea
-                  id="scene-visual-prompt"
-                  rows={3}
-                  value={selectedScene.visualPrompt}
-                  onChange={(e) =>
-                    onUpdateScene(project.id, selectedScene.id, { visualPrompt: e.target.value })
-                  }
-                  placeholder="Descreva movimento de câmera, ambiente, expressão e iluminação..."
-                  className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
-                />
-              </div>
-
-              {/* Parâmetros técnicos: duração, enquadramento, transição */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label htmlFor="scene-duration" className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Duração (5–15s)
+              {/* Bloco rápido: colar bloco completo do plano com parsing automático */}
+              <div className="rounded-lg border border-[#233552] bg-[#0B121F] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="plan-block-paste"
+                    className="flex items-center gap-1.5 text-xs font-semibold text-slate-100"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                    <span>Colar bloco completo do plano</span>
                   </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      id="scene-duration"
-                      type="number"
-                      min={5}
-                      max={15}
-                      value={selectedScene.durationSec}
-                      onChange={(e) => {
-                        const raw = Number(e.target.value);
-                        const clamped = Math.max(5, Math.min(15, Number.isFinite(raw) ? raw : 5));
-                        onUpdateScene(project.id, selectedScene.id, { durationSec: clamped });
-                      }}
-                      className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-2.5 py-2 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlanBlockText(SAMPLE_PLAN_BLOCK);
+                      applyParsedBlock(SAMPLE_PLAN_BLOCK);
+                    }}
+                    className="text-[11px] text-slate-400 hover:text-amber-400 underline underline-offset-2 transition-colors whitespace-nowrap"
+                  >
+                    Testar exemplo
+                  </button>
                 </div>
 
+                <textarea
+                  id="plan-block-paste"
+                  rows={3}
+                  value={planBlockText}
+                  onChange={(e) => setPlanBlockText(e.target.value)}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData('text');
+                    if (pasted && pasted.trim().length > 0) {
+                      e.preventDefault();
+                      setPlanBlockText(pasted);
+                      applyParsedBlock(pasted);
+                    }
+                  }}
+                  placeholder={`Ex.:\nPlano 1.2 (00:08-00:16)\nCâmera/Ação: Travelling lento...\nÁudio/SFX/Música: ...\nPrompt/Direção: ...\nDiálogo: Sem diálogo`}
+                  className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 font-mono text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 truncate">
+                    {lastParseSummary || 'Separa automaticamente ao colar (detecta "Sem diálogo").'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => applyParsedBlock(planBlockText)}
+                    disabled={!planBlockText.trim()}
+                    className="rounded-md bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Separar campos
+                  </button>
+                </div>
+              </div>
+
+              {/* Identificação estruturada: shotCode, timeRange, durationSec */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="scene-shot-code" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Código (shotCode)
+                  </label>
+                  <input
+                    id="scene-shot-code"
+                    type="text"
+                    value={selectedScene.shotCode}
+                    onChange={(e) =>
+                      onUpdateScene(project.id, selectedScene.id, { shotCode: e.target.value })
+                    }
+                    placeholder="Plano 1.1"
+                    className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-2.5 py-2 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="scene-time-range" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Intervalo (timeRange)
+                  </label>
+                  <input
+                    id="scene-time-range"
+                    type="text"
+                    value={selectedScene.timeRange}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const derived = computeDurationFromTimeRange(val);
+                      onUpdateScene(project.id, selectedScene.id, {
+                        timeRange: val,
+                        ...(derived !== null ? { durationSec: derived } : {}),
+                      });
+                    }}
+                    placeholder="00:00-00:08"
+                    className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-2.5 py-2 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="scene-duration" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Duração (durationSec)
+                  </label>
+                  <input
+                    id="scene-duration"
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={selectedScene.durationSec}
+                    onChange={(e) => {
+                      const raw = Number(e.target.value);
+                      const clamped = Math.max(1, Math.min(60, Number.isFinite(raw) ? raw : 5));
+                      onUpdateScene(project.id, selectedScene.id, { durationSec: clamped });
+                    }}
+                    className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-2.5 py-2 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  />
+                </div>
+              </div>
+
+              {/* Ação de câmera e Áudio/SFX/Música */}
+              <div className="space-y-3.5">
+                <div>
+                  <label htmlFor="scene-camera-action" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Câmera / Ação (cameraAction)
+                  </label>
+                  <textarea
+                    id="scene-camera-action"
+                    rows={2}
+                    value={selectedScene.cameraAction}
+                    onChange={(e) =>
+                      onUpdateScene(project.id, selectedScene.id, { cameraAction: e.target.value })
+                    }
+                    placeholder="Ex.: Travelling lento para a frente passando pela porta de vidro..."
+                    className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="scene-audio-sfx" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Áudio / SFX / Música (audioSfxMusic)
+                  </label>
+                  <textarea
+                    id="scene-audio-sfx"
+                    rows={2}
+                    value={selectedScene.audioSfxMusic}
+                    onChange={(e) =>
+                      onUpdateScene(project.id, selectedScene.id, { audioSfxMusic: e.target.value })
+                    }
+                    placeholder="Ex.: Vento suave, clique metálico, cordas graves em fade-in..."
+                    className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="scene-prompt-direction" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    Prompt / Direção (promptDirection)
+                  </label>
+                  <textarea
+                    id="scene-prompt-direction"
+                    rows={3}
+                    value={selectedScene.promptDirection}
+                    onChange={(e) =>
+                      onUpdateScene(project.id, selectedScene.id, {
+                        promptDirection: e.target.value,
+                        visualPrompt: e.target.value,
+                      })
+                    }
+                    placeholder="Direção visual completa, paleta, lente e iluminação do plano..."
+                    className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
+                  />
+                </div>
+              </div>
+
+              {/* Controle de diálogo (hasDialogue) e dialogueText */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="scene-dialogue-text" className="text-xs font-medium text-slate-300">
+                    Diálogo / Narração (dialogueText)
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={selectedScene.hasDialogue}
+                      onChange={(e) =>
+                        onUpdateScene(project.id, selectedScene.id, {
+                          hasDialogue: e.target.checked,
+                        })
+                      }
+                      className="h-3.5 w-3.5 accent-amber-500 rounded"
+                    />
+                    <span>Possui diálogo</span>
+                  </label>
+                </div>
+
+                <textarea
+                  id="scene-dialogue-text"
+                  rows={3}
+                  disabled={!selectedScene.hasDialogue}
+                  value={selectedScene.dialogueText}
+                  onChange={(e) =>
+                    onUpdateScene(project.id, selectedScene.id, {
+                      dialogueText: e.target.value,
+                      dialogue: e.target.value,
+                    })
+                  }
+                  placeholder={
+                    selectedScene.hasDialogue
+                      ? 'Digite o texto falado nesta cena para síntese TTS e legenda automática...'
+                      : 'Sem diálogo — o TTS de fala será ignorado automaticamente.'
+                  }
+                  className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 disabled:opacity-50 disabled:cursor-not-allowed focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
+                />
+                {!selectedScene.hasDialogue && (
+                  <p className="text-[11px] text-amber-400/90">
+                    Plano marcado como sem diálogo (hasDialogue = false): o TTS de fala será pulado.
+                  </p>
+                )}
+              </div>
+
+              {/* Enquadramento e transição */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="scene-framing" className="block text-xs font-medium text-slate-300 mb-1.5">
                     Enquadramento
@@ -499,18 +726,23 @@ export function SceneStudio({
               </div>
 
               {/* Opção LipSync */}
-              <label className="flex items-center justify-between gap-3 rounded-lg border border-[#1E2E47] bg-[#0B121F] px-3.5 py-2.5 cursor-pointer">
+              <label
+                className={`flex items-center justify-between gap-3 rounded-lg border border-[#1E2E47] bg-[#0B121F] px-3.5 py-2.5 ${
+                  selectedScene.hasDialogue ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'
+                }`}
+              >
                 <div>
                   <div className="text-xs font-medium text-slate-200">
                     Sincronização labial opcional (lipSyncProvider)
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    Alinha os lábios ao áudio clonado quando gerar cena completa.
+                    Alinha os lábios ao áudio clonado quando houver diálogo.
                   </div>
                 </div>
                 <input
                   type="checkbox"
-                  checked={selectedScene.assets.lipSyncEnabled}
+                  disabled={!selectedScene.hasDialogue}
+                  checked={selectedScene.hasDialogue && selectedScene.assets.lipSyncEnabled}
                   onChange={(e) =>
                     onUpdateScene(project.id, selectedScene.id, {
                       assets: { ...selectedScene.assets, lipSyncEnabled: e.target.checked },
@@ -520,16 +752,43 @@ export function SceneStudio({
                 />
               </label>
 
-              {/* Status individual e prévia de áudio da cena */}
+              {/* Status individual, resolução de voz (buildVoiceRequest) e prévia de áudio */}
               <div className="space-y-2.5 rounded-lg border border-[#1E2E47] bg-[#090E18] p-3.5">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400">Áudio da fala</span>
-                  <StatusLabel status={selectedScene.assets.audioStatus} compact />
+                  <span className="text-slate-400">Áudio / TTS da fala</span>
+                  {selectedScene.hasDialogue ? (
+                    <StatusLabel status={selectedScene.assets.audioStatus} compact />
+                  ) : (
+                    <span className="text-[11px] font-medium text-slate-500">Sem diálogo</span>
+                  )}
                 </div>
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-slate-400">Clipe de vídeo</span>
                   <StatusLabel status={selectedScene.assets.videoStatus} compact />
                 </div>
+
+                {voicePreview && (
+                  <div className="pt-2 border-t border-[#18253A] text-[11px] text-slate-400 leading-relaxed">
+                    {voicePreview.skipTts ? (
+                      <span>{voicePreview.skipReason}</span>
+                    ) : voicePreview.mode === 'auto_generated' ? (
+                      <span>
+                        Voz ausente: será gerada automaticamente ({voicePreview.profile.gender},{' '}
+                        {voicePreview.profile.age}, {voicePreview.profile.tone}) e salva como{' '}
+                        <span className="font-mono text-amber-400">{voicePreview.voiceId}</span>.
+                      </span>
+                    ) : (
+                      <span>
+                        Voz ativa:{' '}
+                        <span className="font-mono text-slate-200">{voicePreview.voiceId}</span>
+                        {voicePreview.mode === 'reference_audio'
+                          ? ' (com áudio de referência)'
+                          : ' (voiceId persistido)'}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {selectedScene.assets.overallStatus === 'gerando' && (
                   <div className="pt-1">
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1C2A42]">
@@ -625,17 +884,20 @@ export function SceneStudio({
                       isSelected ? 'bg-[#16233A]/80' : 'hover:bg-[#131E32]'
                     }`}
                   >
-                    <td className="py-3 pl-5 pr-3 font-mono text-slate-400 tabular-nums">
-                      {String(idx + 1).padStart(2, '0')}
+                    <td className="py-3 pl-5 pr-3 font-mono text-amber-400/90 tabular-nums whitespace-nowrap">
+                      {scene.shotCode || `Plano 1.${idx + 1}`}
                     </td>
                     <td className="py-3 px-3">
                       <div className="font-medium text-slate-100">{scene.title}</div>
-                      <div className="text-[11px] text-slate-500">
-                        {FRAMING_LABELS[scene.framing]} · {TRANSITION_LABELS[scene.transition]}
+                      <div className="text-[11px] text-slate-500 tabular-nums">
+                        {scene.timeRange} · {FRAMING_LABELS[scene.framing]} ·{' '}
+                        {TRANSITION_LABELS[scene.transition]}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-slate-400 max-w-md hidden md:table-cell">
-                      <p className="truncate">{scene.dialogue || '—'}</p>
+                      <p className="truncate">
+                        {scene.hasDialogue ? scene.dialogueText || scene.dialogue || '—' : 'Sem diálogo'}
+                      </p>
                     </td>
                     <td className="py-3 px-3 text-right font-mono text-slate-200 tabular-nums">
                       {scene.durationSec}s

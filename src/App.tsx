@@ -120,6 +120,7 @@ export default function App() {
                 onRenderScene={store.enqueueSceneRender}
                 onRenderAllScenes={store.enqueueAllProjectScenes}
                 onGoToQueue={() => setActiveView('fila')}
+                onNotify={store.notify}
               />
             ) : (
               renderEmptyProjectFallback()

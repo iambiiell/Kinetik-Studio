@@ -1,5 +1,6 @@
 import type { StudioDatabaseState } from '../../types/studio';
 import { createInitialDemoState } from '../../data/demoData';
+import { formatTimeRangeFromDuration } from '../script/parsePlanBlock';
 
 const STORAGE_KEY = 'kinetik_studio_state_v1';
 
@@ -14,6 +15,42 @@ export interface StorageAdapter {
   loadState(): StudioDatabaseState;
   saveState(state: StudioDatabaseState): void;
   resetState(): StudioDatabaseState;
+}
+
+function normalizeState(state: StudioDatabaseState): StudioDatabaseState {
+  return {
+    ...state,
+    projects: state.projects.map((project) => {
+      let cursor = 0;
+      const ordered = [...(project.scenes || [])].sort((a, b) => a.order - b.order);
+      return {
+        ...project,
+        scenes: ordered.map((scene, idx) => {
+          const durationSec = Number.isFinite(scene.durationSec) && scene.durationSec > 0 ? scene.durationSec : 8;
+          const timeRange = scene.timeRange || formatTimeRangeFromDuration(cursor, durationSec);
+          cursor += durationSec;
+          const dialogueText = scene.dialogueText ?? scene.dialogue ?? '';
+          const hasDialogue =
+            typeof scene.hasDialogue === 'boolean'
+              ? scene.hasDialogue
+              : dialogueText.trim().length > 0;
+          return {
+            ...scene,
+            shotCode: scene.shotCode || `Plano 1.${idx + 1}`,
+            timeRange,
+            durationSec,
+            dialogue: hasDialogue ? dialogueText : '',
+            dialogueText: hasDialogue ? dialogueText : '',
+            hasDialogue,
+            cameraAction: scene.cameraAction ?? '',
+            audioSfxMusic: scene.audioSfxMusic ?? '',
+            promptDirection: scene.promptDirection ?? scene.visualPrompt ?? '',
+            visualPrompt: scene.visualPrompt ?? scene.promptDirection ?? '',
+          };
+        }),
+      };
+    }),
+  };
 }
 
 class LocalStorageAdapter implements StorageAdapter {
@@ -36,7 +73,7 @@ class LocalStorageAdapter implements StorageAdapter {
         this.saveState(seeded);
         return seeded;
       }
-      return parsed;
+      return normalizeState(parsed);
     } catch {
       return createInitialDemoState();
     }

@@ -40,6 +40,11 @@ export interface VoiceReference {
   trimStartSec?: number;
   trimEndSec?: number;
   gainPercent?: number;
+  age?: string;
+  gender?: string;
+  accent?: string;
+  tone?: string;
+  generatedFromProfile?: boolean;
 }
 
 export interface Character {
@@ -71,8 +76,15 @@ export interface SceneAssetState {
 export interface Scene {
   id: string;
   title: string;
+  shotCode: string;
+  timeRange: string;
   characterIds: string[];
   dialogue: string;
+  dialogueText: string;
+  hasDialogue: boolean;
+  cameraAction: string;
+  audioSfxMusic: string;
+  promptDirection: string;
   visualPrompt: string;
   negativePromptOverride?: string;
   durationSec: number;

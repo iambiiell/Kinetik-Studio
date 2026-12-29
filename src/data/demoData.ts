@@ -148,9 +148,20 @@ export function createInitialDemoState(): StudioDatabaseState {
           {
             id: 'scene-01',
             title: 'Abertura na Serra',
+            shotCode: 'Plano 1.1',
+            timeRange: '00:00-00:10',
             characterIds: ['char-helena'],
             dialogue:
               'Quando as nuvens finalmente se acomodam abaixo do cume, o silêncio da serra revela mais do que qualquer mapa estelar.',
+            dialogueText:
+              'Quando as nuvens finalmente se acomodam abaixo do cume, o silêncio da serra revela mais do que qualquer mapa estelar.',
+            hasDialogue: true,
+            cameraAction:
+              'Drone aéreo avançando devagar sobre o vale de névoa em direção à cúpula iluminada.',
+            audioSfxMusic:
+              'Vento suave de altitude e piano minimalista com cordas graves em fade-in.',
+            promptDirection:
+              'Plano aberto cinematográfico ao crepúsculo azul profundo, luz prática âmbar nas janelas do observatório, lente anamórfica 35mm.',
             visualPrompt:
               'Plano aberto cinematográfico da cúpula do observatório moderno ao crepúsculo azul profundo, névoa deslizando entre as montanhas e luz âmbar quente atravessando as janelas de vidro.',
             durationSec: 10,
@@ -170,9 +181,20 @@ export function createInitialDemoState(): StudioDatabaseState {
           {
             id: 'scene-02',
             title: 'Caderno de Telemetria',
+            shotCode: 'Plano 1.2',
+            timeRange: '00:10-00:22',
             characterIds: ['char-helena', 'char-rafael'],
             dialogue:
               'Cada sequência registrada aqui dura poucos segundos na captura, mas juntas elas reconstroem horas inteiras de história do céu.',
+            dialogueText:
+              'Cada sequência registrada aqui dura poucos segundos na captura, mas juntas elas reconstroem horas inteiras de história do céu.',
+            hasDialogue: true,
+            cameraAction:
+              'Travelling lateral lento acompanhando Helena anotando no caderno sob a luminária âmbar.',
+            audioSfxMusic:
+              'Caneta riscando papel, zumbido sutil de consoles eletrônicos e pulso ambiente baixo.',
+            promptDirection:
+              'Plano médio dentro da sala de controle minimalista à noite, contraste quente/frio (âmbar na mesa, azul noturno no vidro).',
             visualPrompt:
               'Plano médio dentro da sala de controle minimalista do observatório à noite, mesa escura iluminada por luminária âmbar enquanto a silhueta do telescópio aparece através da vidraça.',
             durationSec: 12,
@@ -192,9 +214,20 @@ export function createInitialDemoState(): StudioDatabaseState {
           {
             id: 'scene-03',
             title: 'O Horizonte Estrelado',
+            shotCode: 'Plano 1.3',
+            timeRange: '00:22-00:31',
             characterIds: ['char-rafael'],
             dialogue:
               'Antes do amanhecer, basta olhar para o horizonte para lembrar por que continuamos apontando nossas lentes para longe.',
+            dialogueText:
+              'Antes do amanhecer, basta olhar para o horizonte para lembrar por que continuamos apontando nossas lentes para longe.',
+            hasDialogue: true,
+            cameraAction:
+              'Câmera fixa em tripé no terraço com sutil movimento de aproximação em direção às montanhas.',
+            audioSfxMusic:
+              'Brisa noturna distante e acorde longo de sintetizador quente encerrando o bloco.',
+            promptDirection:
+              'Plano aberto do terraço de concreto e vidro sob céu estrelado limpo, luz âmbar baixa no corrimão.',
             visualPrompt:
               'Plano aberto do terraço de concreto e vidro do observatório sob um céu repleto de estrelas, silhuetas das montanhas em azul noturno e reflexo dourado suave no corrimão.',
             durationSec: 9,

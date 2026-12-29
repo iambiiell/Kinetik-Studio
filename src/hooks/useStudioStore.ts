@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DEMO_ASSETS } from '../data/demoData';
+import { computeProjectDuration, DEMO_ASSETS } from '../data/demoData';
 import { createProviders } from '../services/providers';
+import { buildVoiceRequest } from '../services/providers/voiceBuilder';
+import { formatTimeRangeFromDuration } from '../services/script/parsePlanBlock';
 import { studioStorage } from '../services/storage/storageAdapter';
 import type {
   Character,
@@ -102,8 +104,16 @@ export function useStudioStore() {
           {
             id: makeId('scene'),
             title: 'Cena de Abertura',
+            shotCode: 'Plano 1.1',
+            timeRange: '00:00-00:08',
             characterIds: stateRef.current.characters[0] ? [stateRef.current.characters[0].id] : [],
             dialogue: 'Escreva aqui a fala ou narração desta primeira tomada.',
+            dialogueText: 'Escreva aqui a fala ou narração desta primeira tomada.',
+            hasDialogue: true,
+            cameraAction: 'Plano aberto com movimento suave de aproximação.',
+            audioSfxMusic: 'Ambiência sutil compatível com o cenário.',
+            promptDirection:
+              'Plano aberto cinematográfico com iluminação natural dramática e profundidade de campo suave.',
             visualPrompt:
               'Plano aberto cinematográfico com iluminação natural dramática e profundidade de campo suave.',
             durationSec: 8,
@@ -305,11 +315,20 @@ export function useStudioStore() {
         DEMO_ASSETS.sceneControlRoom,
         DEMO_ASSETS.sceneStarfield,
       ];
+      const startSec = targetProj ? computeProjectDuration(targetProj.scenes) : 0;
       const newScene: Scene = {
         id: makeId('scene'),
         title: `Cena ${nextOrder + 1}`,
+        shotCode: `Plano 1.${nextOrder + 1}`,
+        timeRange: formatTimeRangeFromDuration(startSec, 8),
         characterIds: stateRef.current.characters[0] ? [stateRef.current.characters[0].id] : [],
         dialogue: '',
+        dialogueText: '',
+        hasDialogue: false,
+        cameraAction: '',
+        audioSfxMusic: '',
+        promptDirection:
+          'Descreva a ação da câmera, iluminação e ambiente mantendo a continuidade visual do projeto.',
         visualPrompt:
           'Descreva a ação da câmera, iluminação e ambiente mantendo a continuidade visual do projeto.',
         durationSec: 8,
@@ -350,15 +369,36 @@ export function useStudioStore() {
         p.id === projectId
           ? {
               ...p,
-              scenes: p.scenes.map((s) =>
-                s.id === sceneId
-                  ? {
-                      ...s,
-                      ...patch,
-                      assets: patch.assets ? { ...s.assets, ...patch.assets } : s.assets,
-                    }
-                  : s
-              ),
+              scenes: p.scenes.map((s) => {
+                if (s.id !== sceneId) return s;
+                const nextHasDialogue =
+                  patch.hasDialogue !== undefined ? patch.hasDialogue : s.hasDialogue;
+                const nextDialogueText =
+                  patch.dialogueText !== undefined
+                    ? patch.dialogueText
+                    : patch.dialogue !== undefined
+                      ? patch.dialogue
+                      : s.dialogueText;
+                const nextPromptDir =
+                  patch.promptDirection !== undefined ? patch.promptDirection : s.promptDirection;
+                const nextVisual =
+                  patch.visualPrompt !== undefined
+                    ? patch.visualPrompt
+                    : patch.promptDirection !== undefined
+                      ? patch.promptDirection
+                      : s.visualPrompt;
+
+                return {
+                  ...s,
+                  ...patch,
+                  hasDialogue: nextHasDialogue,
+                  dialogueText: nextDialogueText,
+                  dialogue: nextHasDialogue ? nextDialogueText : '',
+                  promptDirection: nextPromptDir,
+                  visualPrompt: nextVisual,
+                  assets: patch.assets ? { ...s.assets, ...patch.assets } : s.assets,
+                };
+              }),
               updatedAt: new Date().toISOString(),
             }
           : p
@@ -520,25 +560,76 @@ export function useStudioStore() {
         let nextVideoStatus = scene.assets.videoStatus;
 
         if (target === 'audio' || target === 'completa') {
-          const ttsRes = await providers.ttsProvider.synthesize({
+          const voiceReq = buildVoiceRequest({
             scene,
             character: leadChar,
-            voiceId: leadChar?.voice.voiceId || 'voz_padrao_br',
-            text: scene.dialogue || scene.title,
-            signal: controller.signal,
-            simulateFailure: simulateFailure && target === 'audio',
-            onProgress: (ev) => {
-              const scaled = target === 'completa' ? Math.round(ev.progress * 0.42) : ev.progress;
-              updateJob(jobId, { progress: scaled, stageLabel: ev.stageLabel });
-              patchSceneAssets(projectId, sceneId, { progress: scaled });
-            },
+            textOverride: scene.dialogueText || scene.dialogue,
           });
-          nextAudioUrl = ttsRes.audioUrl;
-          nextAudioStatus = 'pronto';
-          patchSceneAssets(projectId, sceneId, {
-            audioUrl: nextAudioUrl,
-            audioStatus: 'pronto',
-          });
+
+          if (voiceReq.skipTts) {
+            nextAudioStatus = 'pronto';
+            nextAudioUrl = undefined;
+            const scaled = target === 'completa' ? 42 : 100;
+            updateJob(jobId, {
+              progress: scaled,
+              stageLabel: voiceReq.skipReason || 'Sem diálogo — TTS de fala ignorado',
+            });
+            patchSceneAssets(projectId, sceneId, {
+              audioUrl: undefined,
+              audioStatus: 'pronto',
+              progress: scaled,
+            });
+          } else {
+            const ttsRes = await providers.ttsProvider.synthesize({
+              scene,
+              character: leadChar,
+              voiceId: voiceReq.voiceId,
+              text: voiceReq.text,
+              voiceRequest: voiceReq,
+              signal: controller.signal,
+              simulateFailure: simulateFailure && target === 'audio',
+              onProgress: (ev) => {
+                const scaled = target === 'completa' ? Math.round(ev.progress * 0.42) : ev.progress;
+                updateJob(jobId, { progress: scaled, stageLabel: ev.stageLabel });
+                patchSceneAssets(projectId, sceneId, { progress: scaled });
+              },
+            });
+            nextAudioUrl = ttsRes.audioUrl;
+            nextAudioStatus = 'pronto';
+            patchSceneAssets(projectId, sceneId, {
+              audioUrl: nextAudioUrl,
+              audioStatus: 'pronto',
+            });
+
+            // Persiste automaticamente o voiceId gerado no personagem para manter continuidade
+            if (leadChar && voiceReq.generatedNewVoice && ttsRes.voiceIdUsed) {
+              setState((prev) => ({
+                ...prev,
+                characters: prev.characters.map((c) =>
+                  c.id === leadChar.id
+                    ? {
+                        ...c,
+                        voice: {
+                          ...c.voice,
+                          voiceId: ttsRes.voiceIdUsed,
+                          notes: c.voice.notes?.trim() || ttsRes.generatedVoiceNotes || voiceReq.voiceNotes,
+                          age: voiceReq.profile.age,
+                          gender: voiceReq.profile.gender,
+                          accent: voiceReq.profile.accent,
+                          tone: voiceReq.profile.tone,
+                          generatedFromProfile: true,
+                        },
+                        updatedAt: new Date().toISOString(),
+                      }
+                    : c
+                ),
+              }));
+              notify(
+                `Voz gerada automaticamente para ${leadChar.name} e salva como "${ttsRes.voiceIdUsed}".`,
+                'success'
+              );
+            }
+          }
         }
 
         if (target === 'video' || target === 'completa') {
@@ -547,11 +638,15 @@ export function useStudioStore() {
             leadChar?.negativePrompt ||
             'sem texto na tela, sem marca d’água, sem legendas embutidas';
 
+          const composedPrompt = [scene.cameraAction, scene.promptDirection || scene.visualPrompt]
+            .filter(Boolean)
+            .join(' — ');
+
           const videoRes = await providers.videoProvider.generate({
             scene,
             characters: sceneChars,
             format: project.format,
-            prompt: scene.visualPrompt,
+            prompt: composedPrompt || scene.visualPrompt,
             negativePrompt: negPrompt,
             durationSec: scene.durationSec,
             signal: controller.signal,
@@ -571,7 +666,13 @@ export function useStudioStore() {
           });
         }
 
-        if (target === 'completa' && scene.assets.lipSyncEnabled && nextAudioUrl && nextVideoThumb) {
+        if (
+          target === 'completa' &&
+          scene.hasDialogue &&
+          scene.assets.lipSyncEnabled &&
+          nextAudioUrl &&
+          nextVideoThumb
+        ) {
           await providers.lipSyncProvider.sync({
             scene,
             audioUrl: nextAudioUrl,
