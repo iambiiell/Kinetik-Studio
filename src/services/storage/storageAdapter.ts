@@ -70,6 +70,7 @@ export function clearLegacyFullState(): void {
 export const POSTGRES_SCHEMA_SQL = `-- Esquema PostgreSQL para Kinetik Studio (Aiven via Netlify Functions)
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
+  owner_type TEXT NOT NULL DEFAULT 'project',
   title TEXT NOT NULL,
   synopsis TEXT NOT NULL DEFAULT '',
   format TEXT NOT NULL DEFAULT '16:9' CHECK (format IN ('16:9', '9:16', '1:1')),
@@ -77,9 +78,11 @@ CREATE TABLE IF NOT EXISTS projects (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'project';
 
 CREATE TABLE IF NOT EXISTS characters (
   id TEXT PRIMARY KEY,
+  owner_type TEXT NOT NULL DEFAULT 'character',
   name TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT '',
   physical_description TEXT NOT NULL DEFAULT '',
@@ -90,10 +93,12 @@ CREATE TABLE IF NOT EXISTS characters (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE characters ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'character';
 
 CREATE TABLE IF NOT EXISTS scenes (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  owner_type TEXT NOT NULL DEFAULT 'scene',
   title TEXT NOT NULL,
   shot_code TEXT NOT NULL DEFAULT 'Plano 1.1',
   time_range TEXT NOT NULL DEFAULT '00:00-00:08',
@@ -114,6 +119,7 @@ CREATE TABLE IF NOT EXISTS scenes (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE scenes ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'scene';
 
 CREATE INDEX IF NOT EXISTS idx_scenes_project_order ON scenes(project_id, scene_order);
 
@@ -130,6 +136,7 @@ CREATE TABLE IF NOT EXISTS kinetik_assets (
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'project';
 
 CREATE INDEX IF NOT EXISTS idx_kinetik_assets_owner ON kinetik_assets(owner_type, owner_id);
 CREATE INDEX IF NOT EXISTS idx_kinetik_assets_project ON kinetik_assets(project_id);`;

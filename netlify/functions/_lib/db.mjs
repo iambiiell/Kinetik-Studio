@@ -61,6 +61,7 @@ export function getPool() {
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
+    owner_type TEXT NOT NULL DEFAULT 'project',
     title TEXT NOT NULL,
     synopsis TEXT NOT NULL DEFAULT '',
     format TEXT NOT NULL DEFAULT '16:9' CHECK (format IN ('16:9', '9:16', '1:1')),
@@ -68,8 +69,10 @@ const SCHEMA_STATEMENTS = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'project'`,
   `CREATE TABLE IF NOT EXISTS characters (
     id TEXT PRIMARY KEY,
+    owner_type TEXT NOT NULL DEFAULT 'character',
     name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT '',
     physical_description TEXT NOT NULL DEFAULT '',
@@ -80,9 +83,11 @@ const SCHEMA_STATEMENTS = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE characters ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'character'`,
   `CREATE TABLE IF NOT EXISTS scenes (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    owner_type TEXT NOT NULL DEFAULT 'scene',
     title TEXT NOT NULL,
     shot_code TEXT NOT NULL DEFAULT 'Plano 1.1',
     time_range TEXT NOT NULL DEFAULT '00:00-00:08',
@@ -103,6 +108,7 @@ const SCHEMA_STATEMENTS = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE scenes ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'scene'`,
   `ALTER TABLE scenes ADD COLUMN IF NOT EXISTS shot_code TEXT NOT NULL DEFAULT 'Plano 1.1'`,
   `ALTER TABLE scenes ADD COLUMN IF NOT EXISTS time_range TEXT NOT NULL DEFAULT '00:00-00:08'`,
   `ALTER TABLE scenes ADD COLUMN IF NOT EXISTS dialogue_text TEXT NOT NULL DEFAULT ''`,
@@ -126,6 +132,16 @@ const SCHEMA_STATEMENTS = [
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'project'`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS project_id TEXT`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS storage_bucket TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS storage_path TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'application/octet-stream'`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS size_bytes BIGINT NOT NULL DEFAULT 0`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS file_name TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb`,
+  `ALTER TABLE kinetik_assets ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
   `CREATE INDEX IF NOT EXISTS idx_kinetik_assets_owner ON kinetik_assets(owner_type, owner_id)`,
   `CREATE INDEX IF NOT EXISTS idx_kinetik_assets_project ON kinetik_assets(project_id)`,
 ];

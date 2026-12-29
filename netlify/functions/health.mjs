@@ -1,4 +1,4 @@
-import { ensureSchema, getPool, isDatabaseConfigured } from './_lib/db.mjs';
+import { getPool, isDatabaseConfigured } from './_lib/db.mjs';
 import { jsonResponse, methodNotAllowed } from './_lib/http.mjs';
 
 export async function handler(event) {
@@ -31,7 +31,6 @@ export async function handler(event) {
   const startedAt = Date.now();
   try {
     const result = await pool.query('SELECT 1 AS alive, NOW() AS server_time');
-    await ensureSchema(pool);
     return jsonResponse(200, {
       ok: true,
       configured: true,
@@ -41,17 +40,12 @@ export async function handler(event) {
       latencyMs: Date.now() - startedAt,
     });
   } catch (err) {
-    const rawMsg = typeof err?.message === 'string' ? err.message : String(err);
-    const pgMessage = rawMsg.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[DATABASE_URL]');
-    const pgCode = err?.code ?? null;
-    console.error('[Aiven /api/health] Erro de conexão:', pgCode, pgMessage);
+    console.error('[Aiven /api/health] Erro de conexão:', err?.code || null, err?.message || err);
     return jsonResponse(500, {
       ok: false,
       configured: true,
       database: 'aiven_postgres',
       error: 'Falha ao conectar ao banco PostgreSQL da Aiven.',
-      pgCode,
-      pgMessage,
     });
   }
 }
