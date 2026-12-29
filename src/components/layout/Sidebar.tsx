@@ -1,14 +1,18 @@
 import {
+  AlertCircle,
   Clapperboard,
+  CloudOff,
   Database,
   Download,
   FolderKanban,
   ListChecks,
+  RefreshCw,
   RotateCcw,
   Users,
   X,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
+import type { SyncStatus } from '../../services/aivenSync';
 import type { VideoProject, WorkspaceView } from '../../types/studio';
 import { computeProjectDuration, formatDurationReadable } from '../../data/demoData';
 
@@ -20,7 +24,9 @@ interface SidebarProps {
   onSelectProject: (projectId: string) => void;
   activeJobsCount: number;
   charactersCount: number;
-  storageDriverName: string;
+  syncStatus: SyncStatus;
+  syncMessage: string;
+  onRetrySync: () => void;
   onResetDemo: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -46,12 +52,44 @@ export function Sidebar({
   onSelectProject,
   activeJobsCount,
   charactersCount,
-  storageDriverName,
+  syncStatus,
+  syncMessage,
+  onRetrySync,
   onResetDemo,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
   const activeDuration = activeProject ? computeProjectDuration(activeProject.scenes) : 0;
+
+  const syncMeta =
+    syncStatus === 'conectado'
+      ? {
+          label: 'Conectado ao Aiven',
+          icon: Database,
+          iconClass: 'text-emerald-400',
+          textClass: 'text-emerald-300',
+        }
+      : syncStatus === 'sincronizando'
+        ? {
+            label: 'Sincronizando...',
+            icon: RefreshCw,
+            iconClass: 'text-blue-400 animate-spin',
+            textClass: 'text-slate-200',
+          }
+        : syncStatus === 'erro'
+          ? {
+              label: 'Erro de sincronização',
+              icon: AlertCircle,
+              iconClass: 'text-rose-400',
+              textClass: 'text-rose-300',
+            }
+          : {
+              label: 'Modo local',
+              icon: CloudOff,
+              iconClass: 'text-amber-400',
+              textClass: 'text-amber-300',
+            };
+  const SyncIcon = syncMeta.icon;
 
   const content = (
     <aside className="flex h-full w-64 flex-col bg-[#0C1320] border-r border-[#1A273D] select-none">
@@ -169,15 +207,24 @@ export function Sidebar({
         )}
       </nav>
 
-      {/* Persistência & Restauração */}
+      {/* Sincronização Aiven & Restauração */}
       <div className="border-t border-[#1A273D] px-4 py-3.5 space-y-2.5 shrink-0">
-        <div className="flex items-start gap-2 text-[11px] text-slate-400">
-          <Database className="h-3.5 w-3.5 mt-0.5 text-blue-400 shrink-0" strokeWidth={1.7} />
-          <div className="min-w-0">
-            <div className="text-slate-300 font-medium truncate">Salvamento automático</div>
-            <div className="text-slate-500 truncate">{storageDriverName}</div>
+        <button
+          type="button"
+          onClick={onRetrySync}
+          disabled={syncStatus === 'sincronizando'}
+          title={syncMessage}
+          className="group flex w-full items-start gap-2 rounded-lg p-1.5 -mx-1.5 text-left text-[11px] text-slate-400 hover:bg-[#121D31] transition-colors disabled:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+        >
+          <SyncIcon className={`h-3.5 w-3.5 mt-0.5 shrink-0 ${syncMeta.iconClass}`} strokeWidth={1.8} />
+          <div className="min-w-0 flex-1">
+            <div className={`font-medium truncate ${syncMeta.textClass}`}>{syncMeta.label}</div>
+            <div className="text-slate-500 truncate">{syncMessage}</div>
           </div>
-        </div>
+          {syncStatus !== 'sincronizando' && (
+            <RefreshCw className="h-3 w-3 mt-1 shrink-0 text-slate-600 group-hover:text-slate-300 transition-colors" />
+          )}
+        </button>
 
         <button
           type="button"

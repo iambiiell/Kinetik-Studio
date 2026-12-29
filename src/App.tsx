@@ -71,7 +71,9 @@ export default function App() {
         onSelectProject={store.setActiveProjectId}
         activeJobsCount={store.activeJobsCount}
         charactersCount={store.state.characters.length}
-        storageDriverName={store.storageDriverName}
+        syncStatus={store.syncStatus}
+        syncMessage={store.syncMessage}
+        onRetrySync={store.retrySync}
         onResetDemo={store.resetDemoData}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}

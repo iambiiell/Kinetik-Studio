@@ -1,0 +1,88 @@
+export const JSON_HEADERS = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+export function jsonResponse(statusCode, payload) {
+  return {
+    statusCode,
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  };
+}
+
+export function methodNotAllowed(allowed = ['GET', 'POST', 'PUT', 'DELETE']) {
+  return {
+    statusCode: 405,
+    headers: {
+      ...JSON_HEADERS,
+      Allow: allowed.join(', '),
+    },
+    body: JSON.stringify({ error: `Método não permitido. Use: ${allowed.join(', ')}.` }),
+  };
+}
+
+export function parseJsonBody(event) {
+  if (!event || !event.body) {
+    return { ok: true, data: {} };
+  }
+  try {
+    const raw = event.isBase64Encoded
+      ? Buffer.from(event.body, 'base64').toString('utf-8')
+      : event.body;
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, error: 'O corpo da requisição deve ser um objeto JSON válido.' };
+    }
+    return { ok: true, data };
+  } catch {
+    return { ok: false, error: 'JSON inválido na requisição.' };
+  }
+}
+
+export function getQueryParam(event, key) {
+  const value = event?.queryStringParameters?.[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function sanitizeString(value, maxLen = 500) {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+export function sanitizeId(value, maxLen = 120) {
+  const cleaned = sanitizeString(value, maxLen);
+  return cleaned.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+export function sanitizeNumber(value, fallback = 0, min = 0, max = 1_000_000_000) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+export function isDataUri(value) {
+  return typeof value === 'string' && /^\s*data:/i.test(value);
+}
+
+export function stripInlineDataUris(input) {
+  if (typeof input === 'string') {
+    return isDataUri(input) ? '' : input;
+  }
+  if (Array.isArray(input)) {
+    return input.map((item) => stripInlineDataUris(item));
+  }
+  if (input && typeof input === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(input)) {
+      if (typeof v === 'string' && isDataUri(v)) {
+        out[k] = '';
+      } else {
+        out[k] = stripInlineDataUris(v);
+      }
+    }
+    return out;
+  }
+  return input;
+}

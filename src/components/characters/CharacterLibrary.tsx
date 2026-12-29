@@ -287,7 +287,12 @@ export function CharacterLibrary({
         },
       });
       setAdjustPrompt('');
-      onNotify(`Campos de "${generated.name}" atualizados a partir do texto.`, 'success');
+      onNotify(
+        generated.usedLocalFallback
+          ? `Campos de "${generated.name}" preenchidos pelo parser local (API indisponível).`
+          : `Campos de "${generated.name}" atualizados a partir do texto.`,
+        'success'
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Erro ao ajustar personagem a partir do texto.';
@@ -310,6 +315,7 @@ export function CharacterLibrary({
     try {
       const generated = await generateCharacterFromText({
         prompt,
+        text: prompt,
         mode: 'create',
       });
       const created = onCreateCharacter({
@@ -327,7 +333,12 @@ export function CharacterLibrary({
       setCreatePrompt('');
       setCreatePromptOpen(false);
       setConfirmDelete(false);
-      onNotify(`Personagem "${created.name}" criado e preenchido automaticamente.`, 'success');
+      onNotify(
+        generated.usedLocalFallback
+          ? `Personagem "${created.name}" criado pelo parser local (API indisponível).`
+          : `Personagem "${created.name}" criado e preenchido automaticamente.`,
+        'success'
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Erro ao criar personagem a partir do texto.';

@@ -1,146 +1,135 @@
 import type { StudioDatabaseState } from '../../types/studio';
-import { createInitialDemoState } from '../../data/demoData';
-import { formatTimeRangeFromDuration } from '../script/parsePlanBlock';
 
-const STORAGE_KEY = 'kinetik_studio_state_v1';
+const PREFS_STORAGE_KEY = 'kinetik_studio_prefs_v2';
+
+export interface LightweightPreferences {
+  activeProjectId: string | null;
+  simulateFailureMode: boolean;
+  providerSettings: StudioDatabaseState['providerSettings'];
+}
+
+const DEFAULT_PREFERENCES: LightweightPreferences = {
+  activeProjectId: null,
+  simulateFailureMode: false,
+  providerSettings: {
+    ttsAdapter: 'mock_tts',
+    videoAdapter: 'mock_video',
+    lipSyncAdapter: 'mock_lipsync',
+  },
+};
 
 /**
- * Interface de persistência desacoplada.
- * Atualmente utiliza LocalStorageAdapter para uso imediato no navegador.
- * Para plugar PostgreSQL (Supabase / Aiven / API REST própria), basta trocar
- * a instância ativa por PostgresStorageAdapter.
+ * Persistência leve em localStorage:
+ * Armazena apenas `activeProjectId` e preferências leves de interface.
+ * Projetos, personagens e cenas são sincronizados com o PostgreSQL da Aiven via `/api/*`.
  */
-export interface StorageAdapter {
-  readonly driverName: string;
-  loadState(): StudioDatabaseState;
-  saveState(state: StudioDatabaseState): void;
-  resetState(): StudioDatabaseState;
+export function loadPreferences(): LightweightPreferences {
+  if (typeof window === 'undefined') {
+    return { ...DEFAULT_PREFERENCES };
+  }
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PREFERENCES };
+    const parsed = JSON.parse(raw) as Partial<LightweightPreferences>;
+    return {
+      activeProjectId:
+        typeof parsed.activeProjectId === 'string' ? parsed.activeProjectId : null,
+      simulateFailureMode: Boolean(parsed.simulateFailureMode),
+      providerSettings: {
+        ttsAdapter: parsed.providerSettings?.ttsAdapter ?? DEFAULT_PREFERENCES.providerSettings.ttsAdapter,
+        videoAdapter: parsed.providerSettings?.videoAdapter ?? DEFAULT_PREFERENCES.providerSettings.videoAdapter,
+        lipSyncAdapter: parsed.providerSettings?.lipSyncAdapter ?? DEFAULT_PREFERENCES.providerSettings.lipSyncAdapter,
+      },
+    };
+  } catch {
+    return { ...DEFAULT_PREFERENCES };
+  }
 }
 
-function normalizeState(state: StudioDatabaseState): StudioDatabaseState {
-  return {
-    ...state,
-    projects: state.projects.map((project) => {
-      let cursor = 0;
-      const ordered = [...(project.scenes || [])].sort((a, b) => a.order - b.order);
-      return {
-        ...project,
-        scenes: ordered.map((scene, idx) => {
-          const durationSec = Number.isFinite(scene.durationSec) && scene.durationSec > 0 ? scene.durationSec : 8;
-          const timeRange = scene.timeRange || formatTimeRangeFromDuration(cursor, durationSec);
-          cursor += durationSec;
-          const dialogueText = scene.dialogueText ?? scene.dialogue ?? '';
-          const hasDialogue =
-            typeof scene.hasDialogue === 'boolean'
-              ? scene.hasDialogue
-              : dialogueText.trim().length > 0;
-          return {
-            ...scene,
-            shotCode: scene.shotCode || `Plano 1.${idx + 1}`,
-            timeRange,
-            durationSec,
-            dialogue: hasDialogue ? dialogueText : '',
-            dialogueText: hasDialogue ? dialogueText : '',
-            hasDialogue,
-            cameraAction: scene.cameraAction ?? '',
-            audioSfxMusic: scene.audioSfxMusic ?? '',
-            promptDirection: scene.promptDirection ?? scene.visualPrompt ?? '',
-            visualPrompt: scene.visualPrompt ?? scene.promptDirection ?? '',
-          };
-        }),
-      };
-    }),
-  };
+export function savePreferences(prefs: LightweightPreferences): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Preferências leves não devem bloquear o fluxo do estúdio.
+  }
 }
 
-class LocalStorageAdapter implements StorageAdapter {
-  readonly driverName = 'localStorage (pronto para PostgreSQL)';
-
-  loadState(): StudioDatabaseState {
-    if (typeof window === 'undefined') {
-      return createInitialDemoState();
-    }
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) {
-        const seeded = createInitialDemoState();
-        this.saveState(seeded);
-        return seeded;
-      }
-      const parsed = JSON.parse(raw) as StudioDatabaseState;
-      if (!parsed || !Array.isArray(parsed.projects) || !Array.isArray(parsed.characters)) {
-        const seeded = createInitialDemoState();
-        this.saveState(seeded);
-        return seeded;
-      }
-      return normalizeState(parsed);
-    } catch {
-      return createInitialDemoState();
-    }
-  }
-
-  saveState(state: StudioDatabaseState): void {
-    if (typeof window === 'undefined') return;
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Caso imagens em base64 ultrapassem a cota do localStorage, evita quebra silenciosa.
-      console.warn(
-        '[Kinetik Studio] Cota de localStorage atingida. Conecte um bucket/PostgreSQL para assets grandes.'
-      );
-    }
-  }
-
-  resetState(): StudioDatabaseState {
-    const seeded = createInitialDemoState();
-    this.saveState(seeded);
-    return seeded;
+export function clearLegacyFullState(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem('kinetik_studio_state_v1');
+  } catch {
+    // Sem ação necessária.
   }
 }
 
 /**
- * Esqueleto de referência para integração futura com PostgreSQL (Supabase ou Aiven).
- * Configure VITE_SUPABASE_URL / VITE_API_BASE_URL e implemente as chamadas REST.
+ * Esquema PostgreSQL (Aiven) utilizado pelas Netlify Functions.
  */
-export const POSTGRES_SCHEMA_SQL = `-- Esquema PostgreSQL sugerido para Kinetik Studio (Supabase / Aiven)
-CREATE TABLE projects (
+export const POSTGRES_SCHEMA_SQL = `-- Esquema PostgreSQL para Kinetik Studio (Aiven via Netlify Functions)
+CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
-  synopsis TEXT DEFAULT '',
-  format TEXT NOT NULL CHECK (format IN ('16:9', '9:16', '1:1')),
+  synopsis TEXT NOT NULL DEFAULT '',
+  format TEXT NOT NULL DEFAULT '16:9' CHECK (format IN ('16:9', '9:16', '1:1')),
   export_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE characters (
+CREATE TABLE IF NOT EXISTS characters (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  role TEXT DEFAULT '',
-  physical_description TEXT NOT NULL,
-  style_prompt TEXT NOT NULL,
-  negative_prompt TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  physical_description TEXT NOT NULL DEFAULT '',
+  style_prompt TEXT NOT NULL DEFAULT '',
+  negative_prompt TEXT NOT NULL DEFAULT '',
   images JSONB NOT NULL DEFAULT '[]'::jsonb,
   voice JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE scenes (
+CREATE TABLE IF NOT EXISTS scenes (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
+  shot_code TEXT NOT NULL DEFAULT 'Plano 1.1',
+  time_range TEXT NOT NULL DEFAULT '00:00-00:08',
   character_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
-  dialogue TEXT DEFAULT '',
-  visual_prompt TEXT NOT NULL,
+  dialogue TEXT NOT NULL DEFAULT '',
+  dialogue_text TEXT NOT NULL DEFAULT '',
+  has_dialogue BOOLEAN NOT NULL DEFAULT TRUE,
+  camera_action TEXT NOT NULL DEFAULT '',
+  audio_sfx_music TEXT NOT NULL DEFAULT '',
+  prompt_direction TEXT NOT NULL DEFAULT '',
+  visual_prompt TEXT NOT NULL DEFAULT '',
   negative_prompt_override TEXT,
-  duration_sec NUMERIC(6,2) NOT NULL DEFAULT 8,
-  framing TEXT NOT NULL CHECK (framing IN ('plano_aberto', 'plano_medio', 'close_up')),
-  transition TEXT NOT NULL CHECK (transition IN ('corte_seco', 'fade')),
+  duration_sec NUMERIC(8,2) NOT NULL DEFAULT 8,
+  framing TEXT NOT NULL DEFAULT 'plano_medio' CHECK (framing IN ('plano_aberto', 'plano_medio', 'close_up')),
+  transition TEXT NOT NULL DEFAULT 'fade' CHECK (transition IN ('corte_seco', 'fade')),
   scene_order INTEGER NOT NULL DEFAULT 0,
-  assets JSONB NOT NULL DEFAULT '{}'::jsonb
+  assets JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_scenes_project_order ON scenes(project_id, scene_order);`;
+CREATE INDEX IF NOT EXISTS idx_scenes_project_order ON scenes(project_id, scene_order);
 
-export const studioStorage: StorageAdapter = new LocalStorageAdapter();
+CREATE TABLE IF NOT EXISTS kinetik_assets (
+  id TEXT PRIMARY KEY,
+  owner_type TEXT NOT NULL DEFAULT 'project' CHECK (owner_type IN ('project', 'character', 'scene', 'soundtrack', 'export')),
+  owner_id TEXT NOT NULL DEFAULT '',
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+  storage_bucket TEXT NOT NULL,
+  storage_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+  file_name TEXT NOT NULL DEFAULT '',
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_kinetik_assets_owner ON kinetik_assets(owner_type, owner_id);
+CREATE INDEX IF NOT EXISTS idx_kinetik_assets_project ON kinetik_assets(project_id);`;

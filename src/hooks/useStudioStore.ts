@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { computeProjectDuration, DEMO_ASSETS } from '../data/demoData';
+import { computeProjectDuration, createInitialDemoState, DEMO_ASSETS } from '../data/demoData';
+import { aivenSync, type SyncStatus } from '../services/aivenSync';
 import { createProviders } from '../services/providers';
 import { buildVoiceRequest } from '../services/providers/voiceBuilder';
 import { formatTimeRangeFromDuration } from '../services/script/parsePlanBlock';
-import { studioStorage } from '../services/storage/storageAdapter';
+import {
+  clearLegacyFullState,
+  loadPreferences,
+  savePreferences,
+} from '../services/storage/storageAdapter';
 import type {
   Character,
   ExportSettings,
@@ -34,20 +39,55 @@ function computeOverallStatus(audio: RenderStatus, video: RenderStatus): RenderS
   return 'pendente';
 }
 
+function createBootState(): StudioDatabaseState {
+  const demo = createInitialDemoState();
+  const prefs = loadPreferences();
+  return {
+    ...demo,
+    activeProjectId: prefs.activeProjectId ?? demo.activeProjectId,
+    simulateFailureMode: prefs.simulateFailureMode,
+    providerSettings: prefs.providerSettings,
+  };
+}
+
 export function useStudioStore() {
-  const [state, setState] = useState<StudioDatabaseState>(() => studioStorage.loadState());
+  const [state, setState] = useState<StudioDatabaseState>(() => createBootState());
   const [jobs, setJobs] = useState<RenderJob[]>([]);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('sincronizando');
+  const [syncMessage, setSyncMessage] = useState<string>('Verificando conexão com o Aiven...');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const providers = useMemo(() => createProviders(), []);
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const debounceTimersRef = useRef<Map<string, number>>(new Map());
   const stateRef = useRef(state);
+  const syncStatusRef = useRef<SyncStatus>(syncStatus);
   stateRef.current = state;
+  syncStatusRef.current = syncStatus;
 
-  // Salvamento automático em localStorage (desacoplado via StorageAdapter)
+  // Limpa qualquer estado completo antigo do localStorage (evita consumo desnecessário de cota)
   useEffect(() => {
-    studioStorage.saveState(state);
-  }, [state]);
+    clearLegacyFullState();
+  }, []);
+
+  // Persiste no localStorage apenas activeProjectId e preferências leves
+  useEffect(() => {
+    savePreferences({
+      activeProjectId: state.activeProjectId,
+      simulateFailureMode: state.simulateFailureMode,
+      providerSettings: state.providerSettings,
+    });
+  }, [state.activeProjectId, state.simulateFailureMode, state.providerSettings]);
+
+  // Limpa timers pendentes ao desmontar
+  useEffect(() => {
+    const timers = debounceTimersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
 
   const notify = useCallback((message: string, tone: ToastNotice['tone'] = 'info') => {
     const id = makeId('toast');
@@ -60,6 +100,99 @@ export function useStudioStore() {
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  const markWriteResult = useCallback((ok: boolean, error?: string, unconfiguredOrOffline?: boolean) => {
+    if (ok) {
+      setSyncStatus('conectado');
+      setSyncMessage('Sincronizado com PostgreSQL da Aiven');
+      setLastSyncedAt(new Date().toISOString());
+      return;
+    }
+    if (unconfiguredOrOffline) {
+      setSyncStatus('local');
+      setSyncMessage(error || 'Backend indisponível — alterações mantidas apenas nesta sessão.');
+      return;
+    }
+    setSyncStatus('erro');
+    setSyncMessage(error || 'Erro ao sincronizar alteração com o Aiven.');
+  }, []);
+
+  const scheduleDebouncedSync = useCallback((key: string, fn: () => Promise<void>, delayMs = 450) => {
+    const prev = debounceTimersRef.current.get(key);
+    if (prev) window.clearTimeout(prev);
+    const timer = window.setTimeout(() => {
+      debounceTimersRef.current.delete(key);
+      if (syncStatusRef.current === 'conectado') {
+        void fn();
+      }
+    }, delayMs);
+    debounceTimersRef.current.set(key, timer);
+  }, []);
+
+  const hydrateFromAiven = useCallback(async () => {
+    setSyncStatus('sincronizando');
+    setSyncMessage('Conectando ao PostgreSQL da Aiven...');
+
+    const health = await aivenSync.checkHealth();
+    if (!health.ok) {
+      if (!health.configured) {
+        setSyncStatus('local');
+        setSyncMessage('DATABASE_URL ausente ou servidor offline — operando em memória.');
+      } else {
+        setSyncStatus('erro');
+        setSyncMessage(health.error || 'Falha ao conectar ao banco da Aiven.');
+      }
+      return;
+    }
+
+    const [projRes, charRes] = await Promise.all([
+      aivenSync.fetchProjects(),
+      aivenSync.fetchCharacters(),
+    ]);
+
+    if (!projRes.ok || !charRes.ok) {
+      const err = projRes.error || charRes.error || 'Falha ao carregar dados do Aiven.';
+      setSyncStatus(projRes.offline || projRes.unconfigured ? 'local' : 'erro');
+      setSyncMessage(err);
+      return;
+    }
+
+    let remoteProjects = projRes.data?.projects ?? [];
+    let remoteCharacters = charRes.data?.characters ?? [];
+
+    // Caso o banco esteja vazio na primeira conexão, popula com o projeto de demonstração
+    if (remoteProjects.length === 0 && remoteCharacters.length === 0) {
+      const seeded = createInitialDemoState();
+      await Promise.all(seeded.characters.map((c) => aivenSync.upsertCharacter(c)));
+      await Promise.all(seeded.projects.map((p) => aivenSync.createProject(p)));
+      remoteProjects = seeded.projects;
+      remoteCharacters = seeded.characters;
+    }
+
+    const prefs = loadPreferences();
+    const resolvedActiveId =
+      remoteProjects.find((p) => p.id === prefs.activeProjectId)?.id ??
+      remoteProjects[0]?.id ??
+      null;
+
+    setState((prev) => ({
+      ...prev,
+      projects: remoteProjects,
+      characters: remoteCharacters,
+      activeProjectId: resolvedActiveId,
+    }));
+    setSyncStatus('conectado');
+    setSyncMessage(
+      health.latencyMs !== undefined
+        ? `PostgreSQL da Aiven ativo (${health.latencyMs}ms)`
+        : 'Sincronizado com PostgreSQL da Aiven'
+    );
+    setLastSyncedAt(new Date().toISOString());
+  }, []);
+
+  useEffect(() => {
+    void hydrateFromAiven();
+  }, [hydrateFromAiven]);
 
   const activeProject = useMemo(() => {
     if (!state.activeProjectId) return state.projects[0] ?? null;
@@ -138,9 +271,15 @@ export function useStudioStore() {
         activeProjectId: newProject.id,
       }));
       notify(`Projeto "${newProject.title}" criado.`, 'success');
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.createProject(newProject).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
       return newProject;
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
   const updateProject = useCallback(
@@ -164,8 +303,20 @@ export function useStudioStore() {
           };
         }),
       }));
+
+      scheduleDebouncedSync(`proj:${projectId}`, async () => {
+        const current = stateRef.current.projects.find((p) => p.id === projectId);
+        if (!current) return;
+        const res = await aivenSync.updateProject(projectId, {
+          title: current.title,
+          synopsis: current.synopsis,
+          format: current.format,
+          exportSettings: current.exportSettings,
+        });
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+      });
     },
-    []
+    [markWriteResult, scheduleDebouncedSync]
   );
 
   const duplicateProject = useCallback(
@@ -195,8 +346,14 @@ export function useStudioStore() {
         activeProjectId: copy.id,
       }));
       notify(`Projeto duplicado como "${copy.title}".`, 'success');
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.createProject(copy).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
   const deleteProject = useCallback(
@@ -212,8 +369,14 @@ export function useStudioStore() {
         };
       });
       notify('Projeto excluído.', 'info');
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.deleteProject(projectId).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
   const updateExportSettings = useCallback(
@@ -236,8 +399,17 @@ export function useStudioStore() {
             : p
         ),
       }));
+
+      scheduleDebouncedSync(`proj:${projectId}`, async () => {
+        const current = stateRef.current.projects.find((p) => p.id === projectId);
+        if (!current) return;
+        const res = await aivenSync.updateProject(projectId, {
+          exportSettings: current.exportSettings,
+        });
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+      });
     },
-    []
+    [markWriteResult, scheduleDebouncedSync]
   );
 
   // --- Personagens ---
@@ -263,9 +435,15 @@ export function useStudioStore() {
         characters: [...prev.characters, newChar],
       }));
       notify(`Personagem "${newChar.name}" adicionado.`, 'success');
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.upsertCharacter(newChar).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
       return newChar;
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
   const updateCharacter = useCallback(
@@ -283,8 +461,15 @@ export function useStudioStore() {
             : c
         ),
       }));
+
+      scheduleDebouncedSync(`char:${characterId}`, async () => {
+        const current = stateRef.current.characters.find((c) => c.id === characterId);
+        if (!current) return;
+        const res = await aivenSync.updateCharacter(characterId, current);
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+      });
     },
-    []
+    [markWriteResult, scheduleDebouncedSync]
   );
 
   const deleteCharacter = useCallback(
@@ -301,8 +486,14 @@ export function useStudioStore() {
         })),
       }));
       notify('Personagem removido da biblioteca.', 'info');
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.deleteCharacter(characterId).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
   // --- Cenas ---
@@ -357,57 +548,77 @@ export function useStudioStore() {
         ),
       }));
       notify(`"${newScene.title}" adicionada à timeline.`, 'success');
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.upsertScene(projectId, newScene).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
       return newScene;
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
-  const updateScene = useCallback((projectId: string, sceneId: string, patch: Partial<Scene>) => {
-    setState((prev) => ({
-      ...prev,
-      projects: prev.projects.map((p) =>
-        p.id === projectId
-          ? {
-              ...p,
-              scenes: p.scenes.map((s) => {
-                if (s.id !== sceneId) return s;
-                const nextHasDialogue =
-                  patch.hasDialogue !== undefined ? patch.hasDialogue : s.hasDialogue;
-                const nextDialogueText =
-                  patch.dialogueText !== undefined
-                    ? patch.dialogueText
-                    : patch.dialogue !== undefined
-                      ? patch.dialogue
-                      : s.dialogueText;
-                const nextPromptDir =
-                  patch.promptDirection !== undefined ? patch.promptDirection : s.promptDirection;
-                const nextVisual =
-                  patch.visualPrompt !== undefined
-                    ? patch.visualPrompt
-                    : patch.promptDirection !== undefined
-                      ? patch.promptDirection
-                      : s.visualPrompt;
+  const updateScene = useCallback(
+    (projectId: string, sceneId: string, patch: Partial<Scene>) => {
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                scenes: p.scenes.map((s) => {
+                  if (s.id !== sceneId) return s;
+                  const nextHasDialogue =
+                    patch.hasDialogue !== undefined ? patch.hasDialogue : s.hasDialogue;
+                  const nextDialogueText =
+                    patch.dialogueText !== undefined
+                      ? patch.dialogueText
+                      : patch.dialogue !== undefined
+                        ? patch.dialogue
+                        : s.dialogueText;
+                  const nextPromptDir =
+                    patch.promptDirection !== undefined ? patch.promptDirection : s.promptDirection;
+                  const nextVisual =
+                    patch.visualPrompt !== undefined
+                      ? patch.visualPrompt
+                      : patch.promptDirection !== undefined
+                        ? patch.promptDirection
+                        : s.visualPrompt;
 
-                return {
-                  ...s,
-                  ...patch,
-                  hasDialogue: nextHasDialogue,
-                  dialogueText: nextDialogueText,
-                  dialogue: nextHasDialogue ? nextDialogueText : '',
-                  promptDirection: nextPromptDir,
-                  visualPrompt: nextVisual,
-                  assets: patch.assets ? { ...s.assets, ...patch.assets } : s.assets,
-                };
-              }),
-              updatedAt: new Date().toISOString(),
-            }
-          : p
-      ),
-    }));
-  }, []);
+                  return {
+                    ...s,
+                    ...patch,
+                    hasDialogue: nextHasDialogue,
+                    dialogueText: nextDialogueText,
+                    dialogue: nextHasDialogue ? nextDialogueText : '',
+                    promptDirection: nextPromptDir,
+                    visualPrompt: nextVisual,
+                    assets: patch.assets ? { ...s.assets, ...patch.assets } : s.assets,
+                  };
+                }),
+                updatedAt: new Date().toISOString(),
+              }
+            : p
+        ),
+      }));
+
+      scheduleDebouncedSync(`scene:${sceneId}`, async () => {
+        const proj = stateRef.current.projects.find((p) => p.id === projectId);
+        const scene = proj?.scenes.find((s) => s.id === sceneId);
+        if (!scene) return;
+        const res = await aivenSync.updateScene(projectId, sceneId, scene);
+        markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+      });
+    },
+    [markWriteResult, scheduleDebouncedSync]
+  );
 
   const duplicateScene = useCallback(
     (projectId: string, sceneId: string) => {
+      let duplicatedScene: Scene | null = null;
+      let orderedIds: string[] = [];
+
       setState((prev) => ({
         ...prev,
         projects: prev.projects.map((p) => {
@@ -423,16 +634,29 @@ export function useStudioStore() {
             assets: { ...source.assets },
           };
           ordered.splice(idx + 1, 0, copy);
+          const nextScenes = ordered.map((s, i) => ({ ...s, order: i }));
+          duplicatedScene = nextScenes[idx + 1];
+          orderedIds = nextScenes.map((s) => s.id);
           return {
             ...p,
-            scenes: ordered.map((s, i) => ({ ...s, order: i })),
+            scenes: nextScenes,
             updatedAt: new Date().toISOString(),
           };
         }),
       }));
       notify('Cena duplicada na sequência.', 'success');
+
+      if (syncStatusRef.current === 'conectado' && duplicatedScene) {
+        const created = duplicatedScene;
+        void aivenSync.upsertScene(projectId, created).then(async (res) => {
+          if (res.ok && orderedIds.length > 0) {
+            await aivenSync.reorderScenes(projectId, orderedIds);
+          }
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
   const deleteScene = useCallback(
@@ -449,31 +673,45 @@ export function useStudioStore() {
         }),
       }));
       notify('Cena removida.', 'info');
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.deleteScene(sceneId).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
+        });
+      }
     },
-    [notify]
+    [markWriteResult, notify]
   );
 
-  const reorderScenes = useCallback((projectId: string, orderedSceneIds: string[]) => {
-    setState((prev) => ({
-      ...prev,
-      projects: prev.projects.map((p) => {
-        if (p.id !== projectId) return p;
-        const map = new Map(p.scenes.map((s) => [s.id, s]));
-        const nextScenes: Scene[] = [];
-        orderedSceneIds.forEach((id, idx) => {
-          const found = map.get(id);
-          if (found) nextScenes.push({ ...found, order: idx });
+  const reorderScenes = useCallback(
+    (projectId: string, orderedSceneIds: string[]) => {
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          const map = new Map(p.scenes.map((s) => [s.id, s]));
+          const nextScenes: Scene[] = [];
+          orderedSceneIds.forEach((id, idx) => {
+            const found = map.get(id);
+            if (found) nextScenes.push({ ...found, order: idx });
+          });
+          p.scenes.forEach((s) => {
+            if (!orderedSceneIds.includes(s.id)) {
+              nextScenes.push({ ...s, order: nextScenes.length });
+            }
+          });
+          return { ...p, scenes: nextScenes, updatedAt: new Date().toISOString() };
+        }),
+      }));
+
+      if (syncStatusRef.current === 'conectado') {
+        void aivenSync.reorderScenes(projectId, orderedSceneIds).then((res) => {
+          markWriteResult(res.ok, res.error, res.offline || res.unconfigured);
         });
-        // Segurança caso algum id não esteja no array
-        p.scenes.forEach((s) => {
-          if (!orderedSceneIds.includes(s.id)) {
-            nextScenes.push({ ...s, order: nextScenes.length });
-          }
-        });
-        return { ...p, scenes: nextScenes, updatedAt: new Date().toISOString() };
-      }),
-    }));
-  }, []);
+      }
+    },
+    [markWriteResult]
+  );
 
   // --- Fila de Renderização e Provedores ---
   const patchSceneAssets = useCallback(
@@ -601,29 +839,28 @@ export function useStudioStore() {
               audioStatus: 'pronto',
             });
 
-            // Persiste automaticamente o voiceId gerado no personagem para manter continuidade
             if (leadChar && voiceReq.generatedNewVoice && ttsRes.voiceIdUsed) {
+              const updatedVoice = {
+                ...leadChar.voice,
+                voiceId: ttsRes.voiceIdUsed,
+                notes: leadChar.voice.notes?.trim() || ttsRes.generatedVoiceNotes || voiceReq.voiceNotes,
+                age: voiceReq.profile.age,
+                gender: voiceReq.profile.gender,
+                accent: voiceReq.profile.accent,
+                tone: voiceReq.profile.tone,
+                generatedFromProfile: true,
+              };
               setState((prev) => ({
                 ...prev,
                 characters: prev.characters.map((c) =>
                   c.id === leadChar.id
-                    ? {
-                        ...c,
-                        voice: {
-                          ...c.voice,
-                          voiceId: ttsRes.voiceIdUsed,
-                          notes: c.voice.notes?.trim() || ttsRes.generatedVoiceNotes || voiceReq.voiceNotes,
-                          age: voiceReq.profile.age,
-                          gender: voiceReq.profile.gender,
-                          accent: voiceReq.profile.accent,
-                          tone: voiceReq.profile.tone,
-                          generatedFromProfile: true,
-                        },
-                        updatedAt: new Date().toISOString(),
-                      }
+                    ? { ...c, voice: updatedVoice, updatedAt: new Date().toISOString() }
                     : c
                 ),
               }));
+              if (syncStatusRef.current === 'conectado') {
+                void aivenSync.updateCharacter(leadChar.id, { voice: updatedVoice });
+              }
               notify(
                 `Voz gerada automaticamente para ${leadChar.name} e salva como "${ttsRes.voiceIdUsed}".`,
                 'success'
@@ -693,13 +930,20 @@ export function useStudioStore() {
           stageLabel: 'Concluído com sucesso',
           completedAt: new Date().toISOString(),
         });
-        patchSceneAssets(projectId, sceneId, {
+        const finalAssets = {
+          ...scene.assets,
           audioStatus: nextAudioStatus,
           videoStatus: nextVideoStatus,
           overallStatus: computeOverallStatus(nextAudioStatus, nextVideoStatus),
           progress: nextAudioStatus === 'pronto' && nextVideoStatus === 'pronto' ? 100 : 50,
           lastError: undefined,
-        });
+          audioUrl: nextAudioUrl,
+          videoThumbnailUrl: nextVideoThumb,
+        };
+        patchSceneAssets(projectId, sceneId, finalAssets);
+        if (syncStatusRef.current === 'conectado') {
+          void aivenSync.updateScene(projectId, sceneId, { assets: finalAssets });
+        }
         notify(`"${scene.title}" renderizada (${target}).`, 'success');
       } catch (err) {
         const isAbort = err instanceof DOMException && err.name === 'AbortError';
@@ -795,10 +1039,23 @@ export function useStudioStore() {
     controllersRef.current.forEach((ctrl) => ctrl.abort());
     controllersRef.current.clear();
     setJobs([]);
-    const seeded = studioStorage.resetState();
-    setState(seeded);
+    const seeded = createInitialDemoState();
+    setState((prev) => ({
+      ...seeded,
+      simulateFailureMode: prev.simulateFailureMode,
+      providerSettings: prev.providerSettings,
+    }));
+    if (syncStatusRef.current === 'conectado') {
+      void Promise.all([
+        ...seeded.characters.map((c) => aivenSync.upsertCharacter(c)),
+        ...seeded.projects.map((p) => aivenSync.createProject(p)),
+      ]).then((results) => {
+        const failed = results.find((r) => !r.ok);
+        markWriteResult(!failed, failed?.error, failed?.offline || failed?.unconfigured);
+      });
+    }
     notify('Projeto de demonstração restaurado.', 'info');
-  }, [notify]);
+  }, [markWriteResult, notify]);
 
   const activeJobsCount = useMemo(
     () => jobs.filter((j) => j.status === 'gerando').length,
@@ -811,7 +1068,10 @@ export function useStudioStore() {
     jobs,
     activeJobsCount,
     toasts,
-    storageDriverName: studioStorage.driverName,
+    syncStatus,
+    syncMessage,
+    lastSyncedAt,
+    retrySync: hydrateFromAiven,
     dismissToast,
     setActiveProjectId,
     createProject,
