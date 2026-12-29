@@ -22,11 +22,29 @@ export function redactDbSecrets(message) {
 }
 
 export function jsonResponse(statusCode, payload) {
-  return {
-    statusCode,
-    headers: JSON_HEADERS,
-    body: JSON.stringify(payload),
-  };
+  try {
+    const body = JSON.stringify(payload, (_key, value) =>
+      typeof value === 'bigint' ? value.toString() : value
+    );
+    return {
+      statusCode,
+      headers: JSON_HEADERS,
+      body,
+    };
+  } catch (err) {
+    const detail = redactDbSecrets(err?.message || 'Erro ao serializar resposta JSON.');
+    console.error('[Aiven jsonResponse] Falha de serialização:', detail);
+    return {
+      statusCode: 500,
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        ok: false,
+        error: 'Falha ao serializar resposta JSON.',
+        code: 'JSON_SERIALIZE_ERROR',
+        detail,
+      }),
+    };
+  }
 }
 
 export function dbErrorResponse(err, fallbackMessage = 'Erro ao acessar o banco de dados.') {

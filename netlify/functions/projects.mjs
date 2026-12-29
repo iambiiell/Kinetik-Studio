@@ -1,5 +1,6 @@
 import {
   buildOrderByClause,
+  buildSelectList,
   buildUpdateByIdQuery,
   buildUpsertQuery,
   ensureSchema,
@@ -117,22 +118,66 @@ export async function handler(event) {
   }
 
   try {
-    await ensureSchema(pool);
-    const [projMeta, scenesMeta, assetsMeta] = await Promise.all([
-      getTableMeta(pool, 'projects'),
-      getTableMeta(pool, 'scenes'),
-      getTableMeta(pool, 'kinetik_assets'),
-    ]);
+    // Em GET, evita rodar DDL desnecessário se public.projects já existir
+    let projMeta = await getTableMeta(pool, 'projects');
+    if (method !== 'GET' || projMeta.columns.size === 0) {
+      await ensureSchema(pool);
+      projMeta = await getTableMeta(pool, 'projects', true);
+    }
 
     if (projMeta.columns.size === 0) {
       return jsonResponse(500, {
         ok: false,
         error: 'Tabela public.projects não encontrada no banco de dados.',
         code: '42P01',
+        detail: 'A tabela public.projects não existe ou não possui colunas visíveis no schema public.',
       });
     }
 
     if (method === 'GET') {
+      const PROJECT_SELECT_CANDIDATES = [
+        'id',
+        'owner_type',
+        'title',
+        'synopsis',
+        'format',
+        'export_settings',
+        'created_at',
+        'updated_at',
+      ];
+      const SCENE_SELECT_CANDIDATES = [
+        'id',
+        'project_id',
+        'owner_type',
+        'title',
+        'shot_code',
+        'time_range',
+        'character_ids',
+        'dialogue',
+        'dialogue_text',
+        'has_dialogue',
+        'camera_action',
+        'audio_sfx_music',
+        'prompt_direction',
+        'visual_prompt',
+        'negative_prompt_override',
+        'duration_sec',
+        'framing',
+        'transition',
+        'scene_order',
+        'assets',
+        'created_at',
+        'updated_at',
+      ];
+
+      const projSelect = buildSelectList(projMeta, PROJECT_SELECT_CANDIDATES);
+      const scenesMeta = await getTableMeta(pool, 'scenes');
+      const canQueryScenes =
+        scenesMeta.columns.size > 0 && hasColumn(scenesMeta, 'project_id');
+      const sceneSelect = canQueryScenes
+        ? buildSelectList(scenesMeta, SCENE_SELECT_CANDIDATES)
+        : '';
+
       const rawId = getQueryParam(event, 'id');
       if (rawId) {
         if (!isValidUuid(rawId)) {
@@ -142,62 +187,96 @@ export async function handler(event) {
             code: 'INVALID_UUID',
           });
         }
+        if (!hasColumn(projMeta, 'id')) {
+          return jsonResponse(500, {
+            ok: false,
+            error: 'Coluna id ausente em public.projects.',
+            code: '42703',
+            detail: 'Schema incompatível para consulta por id.',
+          });
+        }
         const idCast = isUuidColumn(projMeta, 'id') ? '::uuid' : '';
         const projRes = await pool.query(
-          `SELECT * FROM public.projects WHERE id = $1${idCast}`,
+          `SELECT ${projSelect} FROM public.projects WHERE id = $1${idCast}`,
           [rawId]
         );
         if (projRes.rowCount === 0) {
           return jsonResponse(404, { ok: false, error: 'Projeto não encontrado.' });
         }
 
-        let scenes = [];
-        if (scenesMeta.columns.size > 0 && hasColumn(scenesMeta, 'project_id')) {
+        let scenesRows = [];
+        if (canQueryScenes) {
           const pidCast = isUuidColumn(scenesMeta, 'project_id') ? '::uuid' : '';
           const sceneOrder = buildOrderByClause(scenesMeta, [
             ['scene_order', 'ASC'],
             ['created_at', 'ASC'],
           ]);
           const scenesRes = await pool.query(
-            `SELECT * FROM public.scenes WHERE project_id = $1${pidCast} ${sceneOrder}`,
+            `SELECT ${sceneSelect} FROM public.scenes WHERE project_id = $1${pidCast} ${sceneOrder}`,
             [rawId]
           );
-          scenes = scenesRes.rows.map(mapSceneRow);
+          scenesRows = scenesRes.rows;
         }
 
-        return jsonResponse(200, {
-          ok: true,
-          project: mapProjectRow(projRes.rows[0], scenes),
-        });
+        try {
+          const mappedScenes = scenesRows.map((row) => mapSceneRow(row));
+          const project = mapProjectRow(projRes.rows[0], mappedScenes);
+          return jsonResponse(200, { ok: true, project });
+        } catch (mapErr) {
+          return jsonResponse(500, {
+            ok: false,
+            error: 'Erro ao mapear ou serializar projeto.',
+            code: 'MAPPING_ERROR',
+            detail: mapErr?.message || String(mapErr),
+          });
+        }
       }
 
       const projOrder = buildOrderByClause(projMeta, [
         ['updated_at', 'DESC'],
         ['created_at', 'DESC'],
       ]);
-      const projRes = await pool.query(`SELECT * FROM public.projects ${projOrder}`);
+      const projRes = await pool.query(`SELECT ${projSelect} FROM public.projects ${projOrder}`);
 
-      const scenesByProject = new Map();
-      if (scenesMeta.columns.size > 0 && hasColumn(scenesMeta, 'project_id')) {
+      let scenesRows = [];
+      if (canQueryScenes && projRes.rows.length > 0) {
         const sceneOrder = buildOrderByClause(scenesMeta, [
           ['project_id', 'ASC'],
           ['scene_order', 'ASC'],
           ['created_at', 'ASC'],
         ]);
-        const scenesRes = await pool.query(`SELECT * FROM public.scenes ${sceneOrder}`);
-        for (const row of scenesRes.rows) {
+        const scenesRes = await pool.query(`SELECT ${sceneSelect} FROM public.scenes ${sceneOrder}`);
+        scenesRows = scenesRes.rows;
+      }
+
+      try {
+        const scenesByProject = new Map();
+        for (const row of scenesRows) {
+          if (row?.project_id == null) continue;
           const pid = String(row.project_id);
           const list = scenesByProject.get(pid) || [];
           list.push(mapSceneRow(row));
           scenesByProject.set(pid, list);
         }
-      }
 
-      const projects = projRes.rows.map((row) =>
-        mapProjectRow(row, scenesByProject.get(String(row.id)) || [])
-      );
-      return jsonResponse(200, { ok: true, projects });
+        const projects = projRes.rows.map((row) =>
+          mapProjectRow(row, row?.id != null ? scenesByProject.get(String(row.id)) || [] : [])
+        );
+        return jsonResponse(200, { ok: true, projects });
+      } catch (mapErr) {
+        return jsonResponse(500, {
+          ok: false,
+          error: 'Erro ao mapear ou serializar lista de projetos.',
+          code: 'MAPPING_ERROR',
+          detail: mapErr?.message || String(mapErr),
+        });
+      }
     }
+
+    const [scenesMeta, assetsMeta] = await Promise.all([
+      getTableMeta(pool, 'scenes'),
+      getTableMeta(pool, 'kinetik_assets'),
+    ]);
 
     if (method === 'POST') {
       const parsed = parseJsonBody(event);

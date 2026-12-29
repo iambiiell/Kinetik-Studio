@@ -1,5 +1,6 @@
 import {
   buildOrderByClause,
+  buildSelectList,
   buildUpdateByIdQuery,
   buildUpsertQuery,
   ensureSchema,
@@ -79,22 +80,38 @@ export async function handler(event) {
   }
 
   try {
-    await ensureSchema(pool);
-    const [charMeta, scenesMeta, assetsMeta] = await Promise.all([
-      getTableMeta(pool, 'characters'),
-      getTableMeta(pool, 'scenes'),
-      getTableMeta(pool, 'kinetik_assets'),
-    ]);
+    // Em GET, evita rodar DDL desnecessário se public.characters já existir
+    let charMeta = await getTableMeta(pool, 'characters');
+    if (method !== 'GET' || charMeta.columns.size === 0) {
+      await ensureSchema(pool);
+      charMeta = await getTableMeta(pool, 'characters', true);
+    }
 
     if (charMeta.columns.size === 0) {
       return jsonResponse(500, {
         ok: false,
         error: 'Tabela public.characters não encontrada no banco de dados.',
         code: '42P01',
+        detail: 'A tabela public.characters não existe ou não possui colunas visíveis no schema public.',
       });
     }
 
     if (method === 'GET') {
+      const CHARACTER_SELECT_CANDIDATES = [
+        'id',
+        'owner_type',
+        'name',
+        'role',
+        'physical_description',
+        'style_prompt',
+        'negative_prompt',
+        'images',
+        'voice',
+        'created_at',
+        'updated_at',
+      ];
+      const charSelect = buildSelectList(charMeta, CHARACTER_SELECT_CANDIDATES);
+
       const rawId = getQueryParam(event, 'id');
       if (rawId) {
         if (!isValidUuid(rawId)) {
@@ -104,24 +121,57 @@ export async function handler(event) {
             code: 'INVALID_UUID',
           });
         }
+        if (!hasColumn(charMeta, 'id')) {
+          return jsonResponse(500, {
+            ok: false,
+            error: 'Coluna id ausente em public.characters.',
+            code: '42703',
+            detail: 'Schema incompatível para consulta por id.',
+          });
+        }
         const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
         const res = await pool.query(
-          `SELECT * FROM public.characters WHERE id = $1${idCast}`,
+          `SELECT ${charSelect} FROM public.characters WHERE id = $1${idCast}`,
           [rawId]
         );
         if (res.rowCount === 0) {
           return jsonResponse(404, { ok: false, error: 'Personagem não encontrado.' });
         }
-        return jsonResponse(200, { ok: true, character: mapCharacterRow(res.rows[0]) });
+        try {
+          const character = mapCharacterRow(res.rows[0]);
+          return jsonResponse(200, { ok: true, character });
+        } catch (mapErr) {
+          return jsonResponse(500, {
+            ok: false,
+            error: 'Erro ao mapear ou serializar personagem.',
+            code: 'MAPPING_ERROR',
+            detail: mapErr?.message || String(mapErr),
+          });
+        }
       }
 
       const orderSql = buildOrderByClause(charMeta, [
         ['created_at', 'ASC'],
         ['name', 'ASC'],
       ]);
-      const res = await pool.query(`SELECT * FROM public.characters ${orderSql}`);
-      return jsonResponse(200, { ok: true, characters: res.rows.map(mapCharacterRow) });
+      const res = await pool.query(`SELECT ${charSelect} FROM public.characters ${orderSql}`);
+      try {
+        const characters = res.rows.map((row) => mapCharacterRow(row));
+        return jsonResponse(200, { ok: true, characters });
+      } catch (mapErr) {
+        return jsonResponse(500, {
+          ok: false,
+          error: 'Erro ao mapear ou serializar lista de personagens.',
+          code: 'MAPPING_ERROR',
+          detail: mapErr?.message || String(mapErr),
+        });
+      }
     }
+
+    const [scenesMeta, assetsMeta] = await Promise.all([
+      getTableMeta(pool, 'scenes'),
+      getTableMeta(pool, 'kinetik_assets'),
+    ]);
 
     if (method === 'POST') {
       const parsed = parseJsonBody(event);

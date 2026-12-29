@@ -235,6 +235,19 @@ function formatParamValue(meta, colName, value) {
   return value;
 }
 
+export function buildSelectList(meta, candidates) {
+  const cols = [];
+  for (const col of candidates) {
+    if (hasColumn(meta, col) && !cols.includes(col)) {
+      cols.push(col);
+    }
+  }
+  if (cols.length === 0) {
+    return Array.from(meta.columns).join(', ') || '*';
+  }
+  return cols.join(', ');
+}
+
 export function buildOrderByClause(meta, candidates) {
   const parts = [];
   for (const [col, dir] of candidates) {
@@ -352,30 +365,42 @@ function safeJsonArray(val, fallback = []) {
   return fallback;
 }
 
+function safeIsoDate(val) {
+  if (!val) return new Date().toISOString();
+  try {
+    const dt = val instanceof Date ? val : new Date(val);
+    if (Number.isNaN(dt.getTime())) return new Date().toISOString();
+    return dt.toISOString();
+  } catch {
+    return new Date().toISOString();
+  }
+}
+
 export function mapSceneRow(row) {
-  const dialogueText = row.dialogue_text || row.dialogue || '';
+  const r = row && typeof row === 'object' ? row : {};
+  const dialogueText = r.dialogue_text || r.dialogue || '';
   const hasDialogue =
-    typeof row.has_dialogue === 'boolean' ? row.has_dialogue : String(dialogueText).trim().length > 0;
+    typeof r.has_dialogue === 'boolean' ? r.has_dialogue : String(dialogueText).trim().length > 0;
   return {
-    id: String(row.id),
-    projectId: row.project_id ? String(row.project_id) : undefined,
-    title: row.title || 'Cena',
-    shotCode: row.shot_code || 'Plano 1.1',
-    timeRange: row.time_range || '00:00-00:08',
-    characterIds: safeJsonArray(row.character_ids, []).map(String),
-    dialogue: hasDialogue ? String(row.dialogue || dialogueText) : '',
+    id: r.id != null ? String(r.id) : '',
+    projectId: r.project_id != null ? String(r.project_id) : undefined,
+    title: r.title || 'Cena',
+    shotCode: r.shot_code || 'Plano 1.1',
+    timeRange: r.time_range || '00:00-00:08',
+    characterIds: safeJsonArray(r.character_ids, []).map(String),
+    dialogue: hasDialogue ? String(r.dialogue || dialogueText) : '',
     dialogueText: hasDialogue ? String(dialogueText) : '',
     hasDialogue,
-    cameraAction: row.camera_action || '',
-    audioSfxMusic: row.audio_sfx_music || '',
-    promptDirection: row.prompt_direction || row.visual_prompt || '',
-    visualPrompt: row.visual_prompt || row.prompt_direction || '',
-    negativePromptOverride: row.negative_prompt_override ?? undefined,
-    durationSec: Number(row.duration_sec) || 8,
-    framing: row.framing || 'plano_medio',
-    transition: row.transition || 'fade',
-    order: Number(row.scene_order) || 0,
-    assets: safeJsonObject(row.assets, {
+    cameraAction: r.camera_action || '',
+    audioSfxMusic: r.audio_sfx_music || '',
+    promptDirection: r.prompt_direction || r.visual_prompt || '',
+    visualPrompt: r.visual_prompt || r.prompt_direction || '',
+    negativePromptOverride: r.negative_prompt_override ?? undefined,
+    durationSec: Number.isFinite(Number(r.duration_sec)) && Number(r.duration_sec) > 0 ? Number(r.duration_sec) : 8,
+    framing: r.framing || 'plano_medio',
+    transition: r.transition || 'fade',
+    order: Number.isFinite(Number(r.scene_order)) ? Number(r.scene_order) : 0,
+    assets: safeJsonObject(r.assets, {
       audioStatus: 'pendente',
       videoStatus: 'pendente',
       overallStatus: 'pendente',
@@ -386,45 +411,48 @@ export function mapSceneRow(row) {
 }
 
 export function mapCharacterRow(row) {
+  const r = row && typeof row === 'object' ? row : {};
   return {
-    id: String(row.id),
-    name: row.name || 'Personagem',
-    role: row.role || '',
-    physicalDescription: row.physical_description || '',
-    stylePrompt: row.style_prompt || '',
-    negativePrompt: row.negative_prompt || 'sem texto na tela, sem marca d’água, sem legendas embutidas',
-    images: safeJsonArray(row.images, []),
-    voice: safeJsonObject(row.voice, { voiceId: 'v_personagem_01' }),
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+    id: r.id != null ? String(r.id) : '',
+    name: r.name || 'Personagem',
+    role: r.role || '',
+    physicalDescription: r.physical_description || '',
+    stylePrompt: r.style_prompt || '',
+    negativePrompt: r.negative_prompt || 'sem texto na tela, sem marca d’água, sem legendas embutidas',
+    images: safeJsonArray(r.images, []),
+    voice: safeJsonObject(r.voice, { voiceId: 'v_personagem_01' }),
+    createdAt: safeIsoDate(r.created_at),
+    updatedAt: safeIsoDate(r.updated_at),
   };
 }
 
 export function mapProjectRow(row, scenes = []) {
+  const r = row && typeof row === 'object' ? row : {};
   return {
-    id: String(row.id),
-    title: row.title || 'Projeto',
-    synopsis: row.synopsis || '',
-    format: row.format || '16:9',
-    exportSettings: safeJsonObject(row.export_settings, {}),
-    scenes,
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+    id: r.id != null ? String(r.id) : '',
+    title: r.title || 'Projeto',
+    synopsis: r.synopsis || '',
+    format: r.format || '16:9',
+    exportSettings: safeJsonObject(r.export_settings, {}),
+    scenes: Array.isArray(scenes) ? scenes : [],
+    createdAt: safeIsoDate(r.created_at),
+    updatedAt: safeIsoDate(r.updated_at),
   };
 }
 
 export function mapAssetRow(row) {
+  const r = row && typeof row === 'object' ? row : {};
   return {
-    id: String(row.id),
-    ownerType: row.owner_type || 'project',
-    ownerId: row.owner_id ? String(row.owner_id) : '',
-    projectId: row.project_id ? String(row.project_id) : null,
-    storageBucket: row.storage_bucket || '',
-    storagePath: row.storage_path || '',
-    mimeType: row.mime_type || 'application/octet-stream',
-    sizeBytes: Number(row.size_bytes) || 0,
-    fileName: row.file_name || '',
-    metadata: safeJsonObject(row.metadata, {}),
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    id: r.id != null ? String(r.id) : '',
+    ownerType: r.owner_type || 'project',
+    ownerId: r.owner_id != null ? String(r.owner_id) : '',
+    projectId: r.project_id != null ? String(r.project_id) : null,
+    storageBucket: r.storage_bucket || '',
+    storagePath: r.storage_path || '',
+    mimeType: r.mime_type || 'application/octet-stream',
+    sizeBytes: Number.isFinite(Number(r.size_bytes)) ? Number(r.size_bytes) : 0,
+    fileName: r.file_name || '',
+    metadata: safeJsonObject(r.metadata, {}),
+    createdAt: safeIsoDate(r.created_at),
   };
 }
