@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Download,
@@ -57,6 +57,7 @@ export function CharacterLibrary({
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   // Estado do ajuste por texto para o personagem selecionado
+  const adjustTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [adjustPrompt, setAdjustPrompt] = useState('');
   const [isAdjusting, setIsAdjusting] = useState(false);
   const [adjustError, setAdjustError] = useState<string | null>(null);
@@ -293,7 +294,8 @@ export function CharacterLibrary({
   const handleAdjustFromText = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!selected) return;
-    const prompt = adjustPrompt.trim();
+    const rawValue = adjustTextareaRef.current?.value ?? adjustPrompt;
+    const prompt = rawValue.trim();
     if (!prompt) {
       setAdjustError('Descreva o personagem ou o ajuste desejado.');
       return;
@@ -573,6 +575,7 @@ export function CharacterLibrary({
                 </div>
 
                 <textarea
+                  ref={adjustTextareaRef}
                   rows={3}
                   value={adjustPrompt}
                   onChange={(e) => {
@@ -587,7 +590,7 @@ export function CharacterLibrary({
                       }, 0);
                     }
                   }}
-                  placeholder="Cole um bloco (Nome:, Função:, Descrição física:, Estilo:, Voz:) para preencher na hora ou descreva o ajuste desejado..."
+                  placeholder="Cole um bloco (com rótulos como Nome:, Função: ou sem rótulo iniciando pelo nome) para preencher na hora..."
                   className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-xs sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
                 />
 
@@ -626,9 +629,14 @@ export function CharacterLibrary({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      disabled={isAdjusting || !adjustPrompt.trim()}
+                      disabled={isAdjusting}
                       onClick={() => {
-                        if (applyParsedFieldsToSelected(adjustPrompt)) {
+                        const rawValue = adjustTextareaRef.current?.value ?? adjustPrompt;
+                        if (!rawValue.trim()) {
+                          setAdjustError('Cole ou digite o texto do personagem antes de separar os campos.');
+                          return;
+                        }
+                        if (applyParsedFieldsToSelected(rawValue)) {
                           setAdjustPrompt('');
                         }
                       }}

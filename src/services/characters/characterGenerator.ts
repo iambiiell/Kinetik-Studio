@@ -125,13 +125,243 @@ function extractStructuredSections(rawText: string): Partial<Record<keyof Genera
   return out;
 }
 
+const NON_NAME_STARTERS = new Set([
+  'homem',
+  'mulher',
+  'jovem',
+  'idoso',
+  'idosa',
+  'menino',
+  'menina',
+  'crianca',
+  'garoto',
+  'garota',
+  'senhor',
+  'senhora',
+  'um',
+  'uma',
+  'ele',
+  'ela',
+  'deixe',
+  'adicione',
+  'troque',
+  'ajuste',
+  'mude',
+  'coloque',
+  'altere',
+  'rejuvenesca',
+  'envelheca',
+  'crie',
+  'novo',
+  'nova',
+  'estilo',
+  'voz',
+  'tom',
+  'luz',
+  'iluminacao',
+  'sem',
+  'com',
+  'na',
+  'no',
+  'em',
+  'para',
+]);
+
+function looksLikePersonName(candidate: string): boolean {
+  const clean = candidate.replace(/^[-*•]+\s*/, '').trim();
+  if (!clean || clean.length < 2 || clean.length > 56) return false;
+  if (/[:\d.!?()[\]{}]/.test(clean)) return false;
+
+  const words = clean.split(/\s+/);
+  if (words.length < 1 || words.length > 5) return false;
+
+  const firstNorm = stripAccents(words[0]).toLowerCase();
+  if (NON_NAME_STARTERS.has(firstNorm)) return false;
+
+  // Permite preposições curtas no meio do nome (ex.: "Helena de Albuquerque")
+  const connectors = new Set(['de', 'da', 'do', 'das', 'dos', 'e']);
+  let capitalizedCount = 0;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const wNorm = stripAccents(w).toLowerCase();
+    if (i > 0 && connectors.has(wNorm)) continue;
+    if (/^[A-ZÀ-Ú][a-zà-ú'-]*$/.test(w) || /^[A-ZÀ-Ú]{2,}$/.test(w)) {
+      capitalizedCount++;
+    } else {
+      return false;
+    }
+  }
+  return capitalizedCount >= 1;
+}
+
+const ROLE_KEYWORDS: { regex: RegExp; label: string }[] = [
+  { regex: /\bdetetive\b/, label: 'Detetive' },
+  { regex: /\binvestigador(?:a)?\b/, label: 'Investigador(a)' },
+  { regex: /\bdelegad[oa]\b/, label: 'Delegado(a)' },
+  { regex: /\bastrofisic[oa]\b/, label: 'Astrofísico(a)' },
+  { regex: /\bastronom[oa]\b/, label: 'Astrônomo(a)' },
+  { regex: /\bcientista\b/, label: 'Cientista' },
+  { regex: /\bpesquisador(?:a)?\b/, label: 'Pesquisador(a)' },
+  { regex: /\bapresentador(?:a)?\b/, label: 'Apresentador(a)' },
+  { regex: /\bchef\b|\bcozinheir[oa]\b/, label: 'Chef de cozinha' },
+  { regex: /\bmedica?\b|\bmedico\b|\bdoutor(?:a)?\b/, label: 'Médico(a)' },
+  { regex: /\bprofessor(?:a)?\b/, label: 'Professor(a)' },
+  { regex: /\bengenheir[oa]\b/, label: 'Engenheiro(a)' },
+  { regex: /\barquitet[oa]\b/, label: 'Arquiteto(a)' },
+  { regex: /\badvogad[oa]\b|\bpromotor(?:a)?\b|\bjuiz(?:a)?\b/, label: 'Jurista' },
+  { regex: /\bjornalista\b|\breporter\b/, label: 'Jornalista' },
+  { regex: /\bdiretor(?:a)?\b|\bprodutor(?:a)?\b/, label: 'Diretor(a)' },
+  { regex: /\bescritor(?:a)?\b|\bautor(?:a)?\b/, label: 'Escritor(a)' },
+  { regex: /\bhistoriador(?:a)?\b|\barqueolog[oa]\b/, label: 'Historiador(a)' },
+  { regex: /\bbiolog[oa]\b|\boceanograf[oa]\b/, label: 'Biólogo(a)' },
+  { regex: /\bpsicolog[oa]\b|\bterapeuta\b/, label: 'Psicólogo(a)' },
+  { regex: /\bcurador(?:a)?\b/, label: 'Curador(a)' },
+  { regex: /\bempresari[oa]\b|\bceo\b|\bfundador(?:a)?\b|\bexecutiv[oa]\b/, label: 'Empresário(a)' },
+  { regex: /\bartist[ao]\b|\bfotograf[oa]\b|\bmusicist[ao]\b|\bmusic[oa]\b/, label: 'Artista' },
+  { regex: /\bpilot[oa]\b|\bastronauta\b|\bcomandante\b|\bcapita[o]?\b/, label: 'Explorador(a) e piloto' },
+  { regex: /\bagente\b|\bespia[o]?\b|\bhacker\b/, label: 'Agente' },
+  { regex: /\bmentor(?:a)?\b|\bguia\b/, label: 'Mentor(a)' },
+  { regex: /\bprotagonista\b/, label: 'Protagonista' },
+  { regex: /\bantagonista\b|\bvila[o]?\b/, label: 'Antagonista' },
+  { regex: /\bnarrador(?:a)?\b/, label: 'Narrador(a)' },
+  { regex: /\bespecialista\b|\banalista\b|\bconsultor(?:a)?\b/, label: 'Especialista' },
+];
+
+interface UnlabeledSplit {
+  name: string | null;
+  role: string | null;
+  bodyText: string;
+}
+
+function extractRoleFromSegment(segment: string): string | null {
+  const clean = segment.replace(/^[-*•/|\s]+/, '').replace(/[.!?]+$/, '').trim();
+  if (!clean) return null;
+
+  // Remove prefixo de idade (ex.: "53 anos, astrofísica sênior" -> "astrofísica sênior")
+  const withoutAge = clean
+    .replace(/^(?:cerca\s+de\s+)?\d{1,3}\s+anos?\b[\s,;/|\-–—]*/i, '')
+    .replace(/^(?:mulher|homem)\b[\s,;/|\-–—]*(?:de\s+)?(?:\d{1,3}\s+anos?\b[\s,;/|\-–—]*)?/i, '')
+    .trim();
+
+  const candidate = withoutAge || clean;
+  const normCand = stripAccents(candidate).toLowerCase();
+
+  // Se for uma frase curta contendo papel/profissão após a idade, preserva a expressão original
+  const hasMatchedKeyword = ROLE_KEYWORDS.some((k) => k.regex.test(normCand));
+  if (hasMatchedKeyword && candidate.length <= 70 && !candidate.includes('\n')) {
+    // Recorta apenas o trecho até a primeira frase/pausa se vier junto com aparência física
+    const shortPart = candidate
+      .split(/\s*[;|]\s*|\.\s+|,\s+(?=(?:cabelo|olhos?|olhar|pele|rosto|barba|sorriso|usando|veste|com\s+voz|voz\s))/i)[0]
+      .trim();
+    if (shortPart && shortPart.length <= 64) {
+      return capitalize(shortPart);
+    }
+  }
+
+  const keywordHit = ROLE_KEYWORDS.find((k) => k.regex.test(normCand));
+  if (keywordHit) return keywordHit.label;
+
+  // Sem keyword conhecida, mas veio logo após "53 anos," ou "53 anos /" como sintagma curto (não aparência/voz)
+  if (
+    withoutAge &&
+    withoutAge.length >= 3 &&
+    withoutAge.length <= 45 &&
+    !/(cabelo|olhos?|olhar|pele|rosto|barba|sorriso|voz|tom|sotaque|jaqueta|sobretudo|camisa|vestido|roupa|luz|paleta|lente)/i.test(
+      normCand
+    )
+  ) {
+    const shortPart = withoutAge.split(/[,;.\n]/)[0].trim();
+    if (shortPart && shortPart.split(/\s+/).length <= 5) {
+      return capitalize(shortPart);
+    }
+  }
+
+  return null;
+}
+
+function parseUnlabeledBlock(text: string): UnlabeledSplit {
+  const lines = text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.replace(/^[-*•]+\s+/, '').trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) {
+    return { name: null, role: null, bodyText: text };
+  }
+
+  // Caso A: primeira linha com separadores "/", "|", "—" ou " - " (ex.: "Helena Albuquerque / 53 anos / astrônoma...")
+  const firstLine = lines[0];
+  const sepParts = firstLine
+    .split(/\s*(?:\/|\||—|–|\s+-\s+)\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (sepParts.length >= 2 && looksLikePersonName(sepParts[0])) {
+    const name = sepParts[0];
+    const restParts = [...sepParts.slice(1), ...lines.slice(1)];
+    let role: string | null = null;
+    for (const seg of restParts.slice(0, 3)) {
+      role = extractRoleFromSegment(seg);
+      if (role) break;
+    }
+    return { name, role, bodyText: restParts.join('. ') };
+  }
+
+  // Caso B: múltiplas linhas onde a 1.ª linha é o nome e a 2.ª/3.ª contêm idade/papel
+  if (lines.length >= 2 && looksLikePersonName(firstLine)) {
+    const name = firstLine;
+    const restLines = lines.slice(1);
+    let role: string | null = null;
+    for (const line of restLines.slice(0, 2)) {
+      const subSegs = line
+        .split(/\s*(?:\/|\||—|–|\s+-\s+)\s*/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      for (const seg of subSegs) {
+        role = extractRoleFromSegment(seg);
+        if (role) break;
+      }
+      if (role) break;
+    }
+    return { name, role, bodyText: restLines.join('\n') };
+  }
+
+  // Caso C: linha única natural (ex.: "Helena Albuquerque, 53 anos, astrofísica...")
+  const leadingMatch = text.match(
+    /^([A-ZÀ-Ú][a-zà-ú'-]+(?:\s+(?:de|da|do|das|dos|[A-ZÀ-Ú][a-zà-ú'-]+)){0,3})\s*(?:,\s*|\(\s*)(?:\d{1,3}\s+anos|homem|mulher|jovem|idos[oa])/i
+  );
+  if (leadingMatch && looksLikePersonName(leadingMatch[1])) {
+    const name = leadingMatch[1].trim();
+    const rest = text.slice(leadingMatch[1].length).replace(/^[\s,():;\-–—/]+/, '').trim();
+    const role = extractRoleFromSegment(rest);
+    return { name, role, bodyText: rest || text };
+  }
+
+  const named = text.match(
+    /(?:chamad[oa]|nome(?:ad[oa])?)\s+(?:de\s+)?([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+)?)/
+  );
+  if (named && looksLikePersonName(named[1])) {
+    return { name: named[1].trim(), role: extractRoleFromSegment(text), bodyText: text };
+  }
+
+  return { name: null, role: null, bodyText: text };
+}
+
 /**
  * Detecta se o texto colado contém rótulos estruturados de ficha de personagem
- * (ex.: Nome:, Função:, Descrição física:, Estilo:, Voz:, etc.).
+ * (ex.: Nome:, Função:, Descrição física:, Estilo:, Voz:, etc.) ou um bloco
+ * claro sem rótulo iniciando pelo nome (ex.: "Helena Albuquerque / 53 anos...").
  */
 export function hasStructuredCharacterLabels(rawText: string): boolean {
-  const sections = extractStructuredSections(rawText || '');
-  return Object.keys(sections).length >= 2 || (Boolean(sections.name) && rawText.includes('\n'));
+  const clean = (rawText || '').trim();
+  if (!clean) return false;
+  const sections = extractStructuredSections(clean);
+  if (Object.keys(sections).length >= 2 || (Boolean(sections.name) && clean.includes('\n'))) {
+    return true;
+  }
+  const unlabeled = parseUnlabeledBlock(clean);
+  return Boolean(unlabeled.name && (clean.includes('\n') || /[\/|—–]/.test(clean)));
 }
 
 function isPlaceholderName(value?: string): boolean {
@@ -142,21 +372,6 @@ function isPlaceholderName(value?: string): boolean {
 function isPlaceholderRole(value?: string): boolean {
   if (!value) return true;
   return PLACEHOLDER_ROLES.has(stripAccents(value).trim().toLowerCase());
-}
-
-function extractInlineName(text: string): string | null {
-  const named = text.match(
-    /(?:chamad[oa]|nome(?:ad[oa])?)\s+(?:de\s+)?([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+)?)/
-  );
-  if (named) return named[1].trim();
-
-  // Ex.: "Carlos Mendes, 42 anos, detetive..."
-  const leading = text.match(
-    /^([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+){0,2})\s*,\s*(?:\d+\s+anos|homem|mulher|jovem|detetive|apresentador|chef|cientista|médic|jornalista)/i
-  );
-  if (leading) return leading[1].trim();
-
-  return null;
 }
 
 function ensureDefaultNegative(raw: string): string {
@@ -171,8 +386,9 @@ function ensureDefaultNegative(raw: string): string {
 }
 
 /**
- * Fallback local determinístico: interpreta texto livre ou bloco estruturado
- * quando /api/characters/generate retornar 404, timeout ou estiver indisponível.
+ * Fallback local determinístico: interpreta texto livre, bloco sem rótulos
+ * (ex.: "Helena Albuquerque / 53 anos...") ou bloco com rótulos quando
+ * /api/characters/generate retornar 404, timeout ou estiver indisponível.
  */
 export function parseCharacterTextLocally(
   rawText: string,
@@ -192,26 +408,16 @@ export function parseCharacterTextLocally(
   const labeledVoiceId = labeled.voiceId || null;
   const labeledVoiceNotes = labeled.voiceNotes || null;
 
-  // 2) Heurísticas para texto natural em PT-BR
-  const inlineName = extractInlineName(text);
+  // 2) Heurísticas para blocos sem rótulos (ex.: 1.ª linha nome, 2.ª/3.ª idade/papel, ou "Nome / 53 anos...")
+  const unlabeled =
+    !labeledName && !labeledRole ? parseUnlabeledBlock(text) : { name: null, role: null, bodyText: text };
+  const analysisText = labeledPhysical || unlabeled.bodyText || text;
 
-  const roleKeywords: { regex: RegExp; label: string }[] = [
-    { regex: /\bdetetive\b/, label: 'Detetive e narrador' },
-    { regex: /\binvestigador(?:a)?\b/, label: 'Investigador(a)' },
-    { regex: /\bapresentador(?:a)?\b/, label: 'Apresentador(a) principal' },
-    { regex: /\bchef\b|\bcozinheir[oa]\b/, label: 'Chef e contador de histórias' },
-    { regex: /\bastrofisic[oa]\b|\bcientista\b|\bpesquisador(?:a)?\b/, label: 'Pesquisador(a) e narrador(a)' },
-    { regex: /\bmedica?\b|\bmedico\b|\bdoutor(?:a)?\b/, label: 'Médico(a) especialista' },
-    { regex: /\breporter\b|\bjornalista\b/, label: 'Jornalista investigativo(a)' },
-    { regex: /\bprofessor(?:a)?\b/, label: 'Professor(a) e educador(a)' },
-    { regex: /\bengenheir[oa]\b/, label: 'Engenheiro(a) técnico(a)' },
-    { regex: /\bpilot[oa]\b|\bastronauta\b/, label: 'Explorador(a) e piloto' },
-    { regex: /\bnarrador(?:a)?\b/, label: 'Narrador(a) principal' },
-  ];
-  const matchedRole = roleKeywords.find((k) => k.regex.test(normText))?.label;
+  const matchedRole =
+    unlabeled.role || ROLE_KEYWORDS.find((k) => k.regex.test(normText))?.label || null;
 
-  const sentences = text
-    .split(/(?<=[.!?])\s+|\n+/)
+  const sentences = analysisText
+    .split(/(?<=[.!?])\s+|\n+|\s*\/\s*/)
     .map((s) => s.trim())
     .filter(Boolean);
 
@@ -228,8 +434,8 @@ export function parseCharacterTextLocally(
   const keepName = mode === 'adjust' && current?.name && !isPlaceholderName(current.name);
   const baseName =
     labeledName ||
-    inlineName ||
-    (keepName ? current!.name! : matchedRole ? matchedRole.split(' ')[0] : 'Personagem Principal');
+    unlabeled.name ||
+    (keepName ? current!.name! : matchedRole ? matchedRole.split(/[ (]/)[0] : 'Personagem Principal');
 
   const keepRole = mode === 'adjust' && current?.role && !isPlaceholderRole(current.role);
   const resolvedRole =
@@ -239,22 +445,22 @@ export function parseCharacterTextLocally(
   const physicalDescription =
     labeledPhysical ||
     (physicalParts.length > 0
-      ? mode === 'adjust' && current?.physicalDescription
+      ? mode === 'adjust' && current?.physicalDescription && !unlabeled.name
         ? `${current.physicalDescription} ${physicalParts.join(' ')}`.trim()
         : physicalParts.join(' ')
-      : mode === 'adjust' && current?.physicalDescription
-        ? `${current.physicalDescription} (${text})`
-        : text);
+      : mode === 'adjust' && current?.physicalDescription && !unlabeled.name
+        ? `${current.physicalDescription} (${analysisText})`
+        : analysisText);
 
   const stylePrompt =
     labeledStyle ||
     (styleParts.length > 0
-      ? mode === 'adjust' && current?.stylePrompt
+      ? mode === 'adjust' && current?.stylePrompt && !unlabeled.name
         ? `${current.stylePrompt} ${styleParts.join(' ')}`.trim()
         : `${styleParts.join(' ')} Fotografia cinematográfica, lente 50mm, textura realista.`
       : mode === 'adjust' && current?.stylePrompt
         ? current.stylePrompt
-        : `Estética cinematográfica coerente com a descrição: ${text}`);
+        : `Estética cinematográfica coerente com a descrição: ${analysisText}`);
 
   const negativePrompt = ensureDefaultNegative(
     labeledNegative || current?.negativePrompt || DEFAULT_NEGATIVE
@@ -270,10 +476,14 @@ export function parseCharacterTextLocally(
   const isCustomPlaceholderVoice = !currentVoiceId || /^v_custom_\d+$/i.test(currentVoiceId);
   const rawVoiceId =
     labeledVoiceId ||
-    (!isCustomPlaceholderVoice ? currentVoiceId : `v_${toSlug(baseName, 12) || 'personagem'}_br_01`);
+    (unlabeled.name && isCustomPlaceholderVoice
+      ? `v_${toSlug(baseName, 12) || 'personagem'}_br_01`
+      : !isCustomPlaceholderVoice
+        ? currentVoiceId
+        : `v_${toSlug(baseName, 12) || 'personagem'}_br_01`);
 
   return {
-    name: capitalize(baseName),
+    name: labeledName || unlabeled.name ? baseName.trim() : capitalize(baseName),
     role: resolvedRole,
     physicalDescription: physicalDescription.slice(0, 1200),
     stylePrompt: stylePrompt.slice(0, 1200),
