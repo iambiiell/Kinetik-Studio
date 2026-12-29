@@ -6,6 +6,7 @@ import {
   Download,
   FolderKanban,
   ListChecks,
+  LogOut,
   RefreshCw,
   RotateCcw,
   Users,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { ComponentType } from 'react';
 import type { SyncStatus } from '../../services/aivenSync';
+import type { AuthUser } from '../../services/authService';
 import type { VideoProject, WorkspaceView } from '../../types/studio';
 import { computeProjectDuration, formatDurationReadable } from '../../data/demoData';
 
@@ -31,6 +33,8 @@ interface SidebarProps {
   onRetrySync: () => void;
   onRetryPending?: () => void;
   onResetDemo: () => void;
+  currentUser?: AuthUser | null;
+  onLogout?: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -62,6 +66,8 @@ export function Sidebar({
   onRetrySync,
   onRetryPending,
   onResetDemo,
+  currentUser,
+  onLogout,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -263,6 +269,28 @@ export function Sidebar({
           <RotateCcw className="h-3 w-3" />
           <span>Restaurar exemplo</span>
         </button>
+
+        {currentUser && (
+          <div className="pt-2.5 border-t border-[#1A273D] flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-slate-200 truncate">
+                {currentUser.name || 'Conta'}
+              </div>
+              <div className="text-[10px] text-slate-500 truncate">{currentUser.email}</div>
+            </div>
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                title="Sair da conta"
+                className="flex items-center gap-1 rounded-md border border-[#243757] px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-200 transition-colors shrink-0"
+              >
+                <LogOut className="h-3 w-3" />
+                <span>Sair</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </aside>
   );

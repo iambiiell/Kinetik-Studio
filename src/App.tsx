@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, FolderPlus, Info, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, CheckCircle2, FolderPlus, Info, Loader2, X } from 'lucide-react';
+import { AuthScreen } from './components/auth/AuthScreen';
 import { CharacterLibrary } from './components/characters/CharacterLibrary';
 import { ExportPanel } from './components/export/ExportPanel';
 import { Sidebar } from './components/layout/Sidebar';
@@ -9,23 +10,71 @@ import { ProjectsDashboard } from './components/projects/ProjectsDashboard';
 import { RenderQueuePanel } from './components/queue/RenderQueuePanel';
 import { SceneStudio } from './components/studio/SceneStudio';
 import { useStudioStore } from './hooks/useStudioStore';
+import { authService, type AuthUser } from './services/authService';
 import type { WorkspaceView } from './types/studio';
 
 export default function App() {
-  const store = useStudioStore();
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<WorkspaceView>('estudio');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(false);
 
-  // Ao abrir Personagens ou Estúdio, garante via GET/POST /api/projects um project_id UUID válido no Aiven
+  const handleUnauthorized = useCallback(() => {
+    setAuthUser(null);
+    setAuthNotice('Sua sessão expirou. Entre novamente para continuar.');
+  }, []);
+
+  const store = useStudioStore({
+    currentUserId: authUser?.id ?? null,
+    onUnauthorized: handleUnauthorized,
+  });
+
+  useEffect(() => {
+    let active = true;
+    void authService.me().then((res) => {
+      if (!active) return;
+      if (res.ok && res.data?.user) {
+        setAuthUser(res.data.user);
+        setAuthNotice(null);
+      } else {
+        setAuthUser(null);
+        if (res.unconfigured) {
+          setAuthNotice(res.error || 'Banco de dados não configurado no servidor.');
+        }
+      }
+      setAuthLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleAuthenticated = useCallback((user: AuthUser) => {
+    setAuthNotice(null);
+    setAuthUser(user);
+    setActiveView('estudio');
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    await authService.logout();
+    store.resetSessionState();
+    setAuthUser(null);
+    setAuthNotice(null);
+    setMobileMenuOpen(false);
+  }, [store]);
+
+  // Ao abrir Personagens ou Estúdio autenticado, garante via GET/POST /api/projects um project_id UUID válido no Aiven
   useEffect(() => {
     if (
+      authUser &&
       (activeView === 'personagens' || activeView === 'estudio') &&
       store.syncStatus === 'conectado'
     ) {
       void store.ensureActiveProjectPersisted();
     }
-  }, [activeView, store.ensureActiveProjectPersisted, store.syncStatus]);
+  }, [activeView, authUser, store.ensureActiveProjectPersisted, store.syncStatus]);
 
   const handleOpenProject = (projectId: string) => {
     store.setActiveProjectId(projectId);
@@ -71,6 +120,24 @@ export default function App() {
     </div>
   );
 
+  if (authLoading) {
+    return (
+      <div className="min-h-screen w-full bg-[#090E18] text-[#E6ECF5] flex flex-col items-center justify-center gap-3">
+        <Loader2 className="h-6 w-6 text-amber-400 animate-spin" />
+        <p className="text-xs text-slate-400">Verificando sessão...</p>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <AuthScreen
+        onAuthenticated={handleAuthenticated}
+        initialNotice={authNotice}
+      />
+    );
+  }
+
   return (
     <div className="flex min-h-screen bg-[#090E18] text-[#E6ECF5]">
       <Sidebar
@@ -88,6 +155,8 @@ export default function App() {
         onRetrySync={store.retrySync}
         onRetryPending={store.retryPendingSync}
         onResetDemo={store.resetDemoData}
+        currentUser={authUser}
+        onLogout={handleLogout}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />

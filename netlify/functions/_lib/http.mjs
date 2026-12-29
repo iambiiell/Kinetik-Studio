@@ -21,14 +21,17 @@ export function redactDbSecrets(message) {
   return message.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[DATABASE_URL]');
 }
 
-export function jsonResponse(statusCode, payload) {
+export function jsonResponse(statusCode, payload, extraHeaders = {}) {
   try {
     const body = JSON.stringify(payload, (_key, value) =>
       typeof value === 'bigint' ? value.toString() : value
     );
     return {
       statusCode,
-      headers: JSON_HEADERS,
+      headers: {
+        ...JSON_HEADERS,
+        ...extraHeaders,
+      },
       body,
     };
   } catch (err) {

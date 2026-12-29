@@ -62,24 +62,31 @@ function formatApiErrorMessage(res: ApiErrorShape, fallback: string): string {
   return `${statusPart} · ${base}${fieldPart}${codePart}`;
 }
 
-function createBootState(): StudioDatabaseState {
-  const demo = createInitialDemoState();
+function createEmptyBootState(): StudioDatabaseState {
   const prefs = loadPreferences();
   return {
-    ...demo,
-    activeProjectId: prefs.activeProjectId ?? demo.activeProjectId,
+    version: 1,
+    activeProjectId: null,
+    projects: [],
+    characters: [],
     simulateFailureMode: prefs.simulateFailureMode,
     providerSettings: prefs.providerSettings,
   };
 }
 
-export function useStudioStore() {
-  const [state, setState] = useState<StudioDatabaseState>(() => createBootState());
+export interface UseStudioStoreOptions {
+  currentUserId: string | null;
+  onUnauthorized?: () => void;
+}
+
+export function useStudioStore(options: UseStudioStoreOptions) {
+  const { currentUserId, onUnauthorized } = options;
+  const [state, setState] = useState<StudioDatabaseState>(() => createEmptyBootState());
   const [jobs, setJobs] = useState<RenderJob[]>([]);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('sincronizando');
   const [syncHttpStatus, setSyncHttpStatus] = useState<number | null>(null);
-  const [syncMessage, setSyncMessage] = useState<string>('Verificando rotas /api/*...');
+  const [syncMessage, setSyncMessage] = useState<string>('Aguardando autenticação...');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [pendingSyncIds, setPendingSyncIds] = useState<string[]>([]);
   const [isRestoringDemo, setIsRestoringDemo] = useState(false);
@@ -87,12 +94,14 @@ export function useStudioStore() {
   const providers = useMemo(() => createProviders(), []);
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
-  const hasBootHydratedRef = useRef(false);
+  const hydratedForUserRef = useRef<string | null>(null);
   const persistedProjectIdsRef = useRef<Set<string>>(new Set());
   const persistedCharacterIdsRef = useRef<Set<string>>(new Set());
   const ensureProjectPromiseRef = useRef<Promise<string | null> | null>(null);
+  const onUnauthorizedRef = useRef(onUnauthorized);
   const stateRef = useRef(state);
   const syncStatusRef = useRef<SyncStatus>(syncStatus);
+  onUnauthorizedRef.current = onUnauthorized;
   stateRef.current = state;
   syncStatusRef.current = syncStatus;
 
@@ -101,14 +110,14 @@ export function useStudioStore() {
     clearLegacyFullState();
   }, []);
 
-  // Persiste no localStorage apenas activeProjectId e preferências leves
+  // Persiste no localStorage apenas preferências leves (activeProjectId só quando autenticado)
   useEffect(() => {
     savePreferences({
-      activeProjectId: state.activeProjectId,
+      activeProjectId: currentUserId ? state.activeProjectId : null,
       simulateFailureMode: state.simulateFailureMode,
       providerSettings: state.providerSettings,
     });
-  }, [state.activeProjectId, state.simulateFailureMode, state.providerSettings]);
+  }, [currentUserId, state.activeProjectId, state.simulateFailureMode, state.providerSettings]);
 
   // Limpa timers pendentes ao desmontar
   useEffect(() => {
@@ -160,6 +169,11 @@ export function useStudioStore() {
         setSyncMessage('Sincronizado via /api/* com o Aiven');
         setLastSyncedAt(new Date().toISOString());
         return true;
+      }
+
+      if (res.status === 401) {
+        onUnauthorizedRef.current?.();
+        return false;
       }
 
       if (options.entityId) {
@@ -236,9 +250,13 @@ export function useStudioStore() {
         aivenSync.fetchCharacters(),
       ]);
 
-      // Se o GET inicial falhar (ex.: 500), registra uma única vez e interrompe sem loops repetidos
+      // Se o GET inicial falhar (ex.: 401 ou 500), registra uma única vez e interrompe sem loops repetidos
       if (!projRes.ok || !charRes.ok) {
         const failed = !projRes.ok ? projRes : charRes;
+        if (failed.status === 401) {
+          onUnauthorizedRef.current?.();
+          return;
+        }
         setSyncHttpStatus(failed.status);
         const msg = formatApiErrorMessage(failed, 'Falha ao ler dados em /api/*.');
         setSyncStatus(failed.offline || failed.unconfigured ? 'local' : 'erro');
@@ -256,51 +274,56 @@ export function useStudioStore() {
       persistedProjectIdsRef.current = new Set(remoteProjects.map((p) => p.id));
       persistedCharacterIdsRef.current = new Set(remoteCharacters.map((c) => c.id));
 
-      // Caso não exista nenhum projeto no Aiven, cria um projeto válido PRIMEIRO (e só popula personagens demo se characters também estiver vazio)
+      // Caso o usuário autenticado ainda não tenha projeto no Aiven, cria um projeto inicial válido automaticamente
       if (remoteProjects.length === 0) {
-        const seeded = createInitialDemoState();
-        const seedProjs = await Promise.all(
-          seeded.projects.map((p) => aivenSync.createProject(p))
-        );
-        const failedProjSeed = seedProjs.find((r) => !r.ok);
-        if (failedProjSeed) {
-          setSyncHttpStatus(failedProjSeed.status);
+        const now = new Date().toISOString();
+        const defaultFormat: VideoFormat = '16:9';
+        const formatMeta = FORMAT_META[defaultFormat];
+        const initialProject: VideoProject = {
+          id: makeUuid(),
+          title: 'Meu Primeiro Projeto',
+          synopsis: 'Projeto inicial criado automaticamente para sua conta no Kinetik Studio.',
+          format: defaultFormat,
+          createdAt: now,
+          updatedAt: now,
+          exportSettings: {
+            resolution: formatMeta.defaultResolution,
+            fps: 24,
+            quality: 'alta',
+            bitrateMbps: 16,
+            container: 'mp4',
+            codec: 'h264',
+            audioCodec: 'aac',
+            fastStart: true,
+            includeSubtitles: true,
+            subtitleMode: 'sidecar_srt',
+            soundtrack: {
+              enabled: false,
+              fileName: '',
+              volume: 25,
+              duckingUnderVoice: true,
+            },
+          },
+          scenes: [],
+        };
+        const createRes = await aivenSync.createProject(initialProject);
+        if (!createRes.ok) {
+          if (createRes.status === 401) {
+            onUnauthorizedRef.current?.();
+            return;
+          }
+          setSyncHttpStatus(createRes.status);
           const msg = formatApiErrorMessage(
-            failedProjSeed,
-            'Falha ao inicializar projeto de exemplo no Aiven.'
+            createRes,
+            'Falha ao inicializar projeto inicial no Aiven.'
           );
           setSyncStatus('erro');
           setSyncMessage(msg);
           if (manual) notify(msg, 'error');
           return;
         }
-        remoteProjects = seedProjs.map((r, i) => r.data?.project ?? seeded.projects[i]);
+        remoteProjects = [createRes.data?.project ?? initialProject];
         persistedProjectIdsRef.current = new Set(remoteProjects.map((p) => p.id));
-
-        if (remoteCharacters.length === 0) {
-          const seedProjectId = remoteProjects[0]?.id;
-          if (seedProjectId && isValidUuid(seedProjectId)) {
-            const seedChars = await Promise.all(
-              seeded.characters.map((c) =>
-                aivenSync.upsertCharacter({ ...c, projectId: seedProjectId }, seedProjectId)
-              )
-            );
-            const failedCharSeed = seedChars.find((r) => !r.ok);
-            if (failedCharSeed) {
-              setSyncHttpStatus(failedCharSeed.status);
-              const msg = formatApiErrorMessage(
-                failedCharSeed,
-                'Falha ao inicializar personagens de exemplo no Aiven.'
-              );
-              setSyncStatus('erro');
-              setSyncMessage(msg);
-              if (manual) notify(msg, 'error');
-              return;
-            }
-            remoteCharacters = seedChars.map((r, i) => r.data?.character ?? { ...seeded.characters[i], projectId: seedProjectId });
-            persistedCharacterIdsRef.current = new Set(remoteCharacters.map((c) => c.id));
-          }
-        }
       }
 
       const prefs = loadPreferences();
@@ -331,12 +354,43 @@ export function useStudioStore() {
     [notify]
   );
 
-  // Dispara apenas uma vez ao montar (evita loops em StrictMode ou quando o GET inicial retorna 500)
+  const resetSessionState = useCallback(() => {
+    controllersRef.current.forEach((ctrl) => ctrl.abort());
+    controllersRef.current.clear();
+    debounceTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    debounceTimersRef.current.clear();
+    persistedProjectIdsRef.current.clear();
+    persistedCharacterIdsRef.current.clear();
+    ensureProjectPromiseRef.current = null;
+    hydratedForUserRef.current = null;
+    setJobs([]);
+    setPendingSyncIds([]);
+    setLastSyncedAt(null);
+    setSyncHttpStatus(null);
+    setSyncStatus('sincronizando');
+    setSyncMessage('Aguardando autenticação...');
+    setState((prev) => ({
+      version: prev.version,
+      activeProjectId: null,
+      projects: [],
+      characters: [],
+      simulateFailureMode: prev.simulateFailureMode,
+      providerSettings: prev.providerSettings,
+    }));
+  }, []);
+
+  // Isola completamente o estado em memória quando o usuário entra, sai ou troca de conta
   useEffect(() => {
-    if (hasBootHydratedRef.current) return;
-    hasBootHydratedRef.current = true;
+    if (!currentUserId) {
+      resetSessionState();
+      return;
+    }
+
+    if (hydratedForUserRef.current === currentUserId) return;
+    resetSessionState();
+    hydratedForUserRef.current = currentUserId;
     void hydrateFromAiven(false);
-  }, [hydrateFromAiven]);
+  }, [currentUserId, hydrateFromAiven, resetSessionState]);
 
   const ensureActiveProjectPersisted = useCallback(
     async (preferredProjectId?: string | null): Promise<string | null> => {
@@ -1861,6 +1915,7 @@ export function useStudioStore() {
     setSimulateFailureMode,
     setProviderAdapter,
     resetDemoData,
+    resetSessionState,
     notify,
   };
 }

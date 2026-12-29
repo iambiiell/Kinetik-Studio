@@ -17,6 +17,7 @@ export interface ApiResult<T> {
   status: number;
   offline?: boolean;
   unconfigured?: boolean;
+  unauthorized?: boolean;
   error?: string;
   code?: string | null;
   field?: string | null;
@@ -82,8 +83,10 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<ApiResult<
   try {
     const response = await fetch(url, {
       ...init,
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'KinetikStudio',
         ...(init?.headers || {}),
       },
       signal: controller.signal,
@@ -112,6 +115,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<ApiResult<
         status: response.status,
         data: (json ?? undefined) as T | undefined,
         unconfigured: response.status === 503 && json?.configured === false,
+        unauthorized: response.status === 401,
         error: errorMsg,
         code,
         field,

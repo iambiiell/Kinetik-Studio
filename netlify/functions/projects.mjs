@@ -12,6 +12,7 @@ import {
   mapProjectRow,
   mapSceneRow,
 } from './_lib/db.mjs';
+import { requireAuth } from './_lib/auth.mjs';
 import {
   dbErrorResponse,
   generateUuid,
@@ -100,6 +101,12 @@ export async function handler(event) {
     return { statusCode: 204, headers: {}, body: '' };
   }
 
+  const auth = requireAuth(event);
+  if (!auth.ok) {
+    return auth.response;
+  }
+  const currentUser = auth.user;
+
   if (!isDatabaseConfigured()) {
     return jsonResponse(503, {
       ok: false,
@@ -118,9 +125,9 @@ export async function handler(event) {
   }
 
   try {
-    // Em GET, evita rodar DDL desnecessário se public.projects já existir
+    // Em GET, evita rodar DDL desnecessário se public.projects já existir com coluna user_id
     let projMeta = await getTableMeta(pool, 'projects');
-    if (method !== 'GET' || projMeta.columns.size === 0) {
+    if (method !== 'GET' || projMeta.columns.size === 0 || !hasColumn(projMeta, 'user_id')) {
       await ensureSchema(pool);
       projMeta = await getTableMeta(pool, 'projects', true);
     }
@@ -134,9 +141,22 @@ export async function handler(event) {
       });
     }
 
+    if (!hasColumn(projMeta, 'user_id')) {
+      return jsonResponse(500, {
+        ok: false,
+        error: 'Coluna user_id ausente em public.projects.',
+        code: '42703',
+        detail: 'Não foi possível isolar projetos por usuário.',
+      });
+    }
+
+    const projIdCast = isUuidColumn(projMeta, 'id') ? '::uuid' : '';
+    const projUserCast = isUuidColumn(projMeta, 'user_id') ? '::uuid' : '';
+
     if (method === 'GET') {
       const PROJECT_SELECT_CANDIDATES = [
         'id',
+        'user_id',
         'owner_type',
         'title',
         'synopsis',
@@ -195,10 +215,9 @@ export async function handler(event) {
             detail: 'Schema incompatível para consulta por id.',
           });
         }
-        const idCast = isUuidColumn(projMeta, 'id') ? '::uuid' : '';
         const projRes = await pool.query(
-          `SELECT ${projSelect} FROM public.projects WHERE id = $1${idCast}`,
-          [rawId]
+          `SELECT ${projSelect} FROM public.projects WHERE id = $1${projIdCast} AND user_id = $2${projUserCast}`,
+          [rawId, currentUser.id]
         );
         if (projRes.rowCount === 0) {
           return jsonResponse(404, { ok: false, error: 'Projeto não encontrado.' });
@@ -236,16 +255,23 @@ export async function handler(event) {
         ['updated_at', 'DESC'],
         ['created_at', 'DESC'],
       ]);
-      const projRes = await pool.query(`SELECT ${projSelect} FROM public.projects ${projOrder}`);
+      const projRes = await pool.query(
+        `SELECT ${projSelect} FROM public.projects WHERE user_id = $1${projUserCast} ${projOrder}`,
+        [currentUser.id]
+      );
 
       let scenesRows = [];
       if (canQueryScenes && projRes.rows.length > 0) {
+        const spidCast = isUuidColumn(scenesMeta, 'project_id') ? '::uuid' : '';
         const sceneOrder = buildOrderByClause(scenesMeta, [
           ['project_id', 'ASC'],
           ['scene_order', 'ASC'],
           ['created_at', 'ASC'],
         ]);
-        const scenesRes = await pool.query(`SELECT ${sceneSelect} FROM public.scenes ${sceneOrder}`);
+        const scenesRes = await pool.query(
+          `SELECT ${sceneSelect} FROM public.scenes WHERE project_id${spidCast} IN (SELECT id${projIdCast} FROM public.projects WHERE user_id = $1${projUserCast}) ${sceneOrder}`,
+          [currentUser.id]
+        );
         scenesRows = scenesRes.rows;
       }
 
@@ -304,8 +330,21 @@ export async function handler(event) {
         });
       }
 
+      const existingCheck = await pool.query(
+        `SELECT id, user_id FROM public.projects WHERE id = $1${projIdCast} LIMIT 1`,
+        [id]
+      );
+      if (existingCheck.rowCount > 0 && String(existingCheck.rows[0].user_id || '') !== currentUser.id) {
+        return jsonResponse(403, {
+          ok: false,
+          error: 'Você não tem permissão para alterar este projeto.',
+          code: 'FORBIDDEN',
+        });
+      }
+
       const record = {
         id,
+        user_id: currentUser.id,
         owner_type: 'project',
         title,
         synopsis: sanitizeString(body.synopsis, 2000),
@@ -392,15 +431,21 @@ export async function handler(event) {
         });
       }
 
-      const idCast = isUuidColumn(projMeta, 'id') ? '::uuid' : '';
       const existing = await pool.query(
-        `SELECT * FROM public.projects WHERE id = $1${idCast}`,
+        `SELECT * FROM public.projects WHERE id = $1${projIdCast}`,
         [rawId]
       );
       if (existing.rowCount === 0) {
         return jsonResponse(404, { ok: false, error: 'Projeto não encontrado.' });
       }
       const cur = existing.rows[0];
+      if (String(cur.user_id || '') !== currentUser.id) {
+        return jsonResponse(403, {
+          ok: false,
+          error: 'Você não tem permissão para alterar este projeto.',
+          code: 'FORBIDDEN',
+        });
+      }
 
       const patch = {};
       if (body.title !== undefined) patch.title = sanitizeString(body.title, 200) || cur.title;
@@ -465,6 +510,23 @@ export async function handler(event) {
       try {
         await client.query('BEGIN');
 
+        const ownerCheck = await client.query(
+          `SELECT id, user_id FROM public.projects WHERE id = $1${projIdCast} LIMIT 1`,
+          [rawId]
+        );
+        if (ownerCheck.rowCount === 0) {
+          await client.query('ROLLBACK');
+          return jsonResponse(404, { ok: false, error: 'Projeto não encontrado.' });
+        }
+        if (String(ownerCheck.rows[0].user_id || '') !== currentUser.id) {
+          await client.query('ROLLBACK');
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para excluir este projeto.',
+            code: 'FORBIDDEN',
+          });
+        }
+
         if (assetsMeta.columns.size > 0 && hasColumn(assetsMeta, 'project_id')) {
           const apidCast = isUuidColumn(assetsMeta, 'project_id') ? '::uuid' : '';
           await client.query(
@@ -481,10 +543,9 @@ export async function handler(event) {
           );
         }
 
-        const idCast = isUuidColumn(projMeta, 'id') ? '::uuid' : '';
         const deleted = await client.query(
-          `DELETE FROM public.projects WHERE id = $1${idCast} RETURNING id`,
-          [rawId]
+          `DELETE FROM public.projects WHERE id = $1${projIdCast} AND user_id = $2${projUserCast} RETURNING id`,
+          [rawId, currentUser.id]
         );
         if (deleted.rowCount === 0) {
           await client.query('ROLLBACK');

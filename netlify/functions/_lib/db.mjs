@@ -7,7 +7,7 @@ let poolConnectionUrl = '';
 let schemaPromise = null;
 const tableMetaCache = new Map();
 
-const ALLOWED_TABLES = new Set(['projects', 'characters', 'scenes', 'kinetik_assets']);
+const ALLOWED_TABLES = new Set(['users', 'projects', 'characters', 'scenes', 'kinetik_assets']);
 
 export function isDatabaseConfigured() {
   return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
@@ -63,8 +63,21 @@ export function getPool() {
 }
 
 const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS public.users (
+    id UUID PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `ALTER TABLE public.users ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE public.users ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE public.users ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+  `ALTER TABLE public.users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
   `CREATE TABLE IF NOT EXISTS public.projects (
     id UUID PRIMARY KEY,
+    user_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
     owner_type TEXT NOT NULL DEFAULT 'project',
     title TEXT NOT NULL,
     synopsis TEXT NOT NULL DEFAULT '',
@@ -73,6 +86,8 @@ const SCHEMA_STATEMENTS = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS user_id UUID`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_user_id ON public.projects(user_id)`,
   `ALTER TABLE public.projects ADD COLUMN IF NOT EXISTS owner_type TEXT NOT NULL DEFAULT 'project'`,
   `CREATE TABLE IF NOT EXISTS public.characters (
     id UUID PRIMARY KEY,

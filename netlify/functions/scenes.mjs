@@ -10,6 +10,7 @@ import {
   isUuidColumn,
   mapSceneRow,
 } from './_lib/db.mjs';
+import { requireAuth } from './_lib/auth.mjs';
 import {
   dbErrorResponse,
   generateUuid,
@@ -39,6 +40,12 @@ export async function handler(event) {
   if (method === 'OPTIONS') {
     return { statusCode: 204, headers: {}, body: '' };
   }
+
+  const auth = requireAuth(event);
+  if (!auth.ok) {
+    return auth.response;
+  }
+  const currentUser = auth.user;
 
   if (!isDatabaseConfigured()) {
     return jsonResponse(503, {
@@ -73,6 +80,23 @@ export async function handler(event) {
       });
     }
 
+    const projIdCast = isUuidColumn(projMeta, 'id') ? '::uuid' : '';
+    const projUserCast = isUuidColumn(projMeta, 'user_id') ? '::uuid' : '';
+    const sceneProjCast = isUuidColumn(scenesMeta, 'project_id') ? '::uuid' : '';
+
+    const checkProjectOwnership = async (projectId, dbClient = pool) => {
+      if (!projectId || projMeta.columns.size === 0 || !hasColumn(projMeta, 'id')) {
+        return 'not_found';
+      }
+      const res = await dbClient.query(
+        `SELECT user_id FROM public.projects WHERE id = $1${projIdCast} LIMIT 1`,
+        [projectId]
+      );
+      if (res.rowCount === 0) return 'not_found';
+      if (String(res.rows[0].user_id || '') !== currentUser.id) return 'forbidden';
+      return 'ok';
+    };
+
     if (method === 'GET') {
       const rawId = getQueryParam(event, 'id');
       const rawProjectId = getQueryParam(event, 'projectId') || getQueryParam(event, 'project_id');
@@ -86,7 +110,14 @@ export async function handler(event) {
           });
         }
         const idCast = isUuidColumn(scenesMeta, 'id') ? '::uuid' : '';
-        const res = await pool.query(`SELECT * FROM public.scenes WHERE id = $1${idCast}`, [rawId]);
+        const res = await pool.query(
+          `SELECT * FROM public.scenes
+           WHERE id = $1${idCast}
+             AND project_id${sceneProjCast} IN (
+               SELECT id${projIdCast} FROM public.projects WHERE user_id = $2${projUserCast}
+             )`,
+          [rawId, currentUser.id]
+        );
         if (res.rowCount === 0) {
           return jsonResponse(404, { ok: false, error: 'Cena não encontrada.' });
         }
@@ -101,19 +132,38 @@ export async function handler(event) {
         });
       }
 
+      if (rawProjectId) {
+        const ownership = await checkProjectOwnership(rawProjectId);
+        if (ownership === 'forbidden') {
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para acessar cenas deste projeto.',
+            code: 'FORBIDDEN',
+          });
+        }
+        if (ownership === 'not_found') {
+          return jsonResponse(200, { ok: true, scenes: [] });
+        }
+      }
+
       const orderSql = buildOrderByClause(scenesMeta, [
         ['project_id', 'ASC'],
         ['scene_order', 'ASC'],
         ['created_at', 'ASC'],
       ]);
-      const pidCast = isUuidColumn(scenesMeta, 'project_id') ? '::uuid' : '';
       const res =
         rawProjectId && hasColumn(scenesMeta, 'project_id')
           ? await pool.query(
-              `SELECT * FROM public.scenes WHERE project_id = $1${pidCast} ${orderSql}`,
+              `SELECT * FROM public.scenes WHERE project_id = $1${sceneProjCast} ${orderSql}`,
               [rawProjectId]
             )
-          : await pool.query(`SELECT * FROM public.scenes ${orderSql}`);
+          : await pool.query(
+              `SELECT * FROM public.scenes
+               WHERE project_id${sceneProjCast} IN (
+                 SELECT id${projIdCast} FROM public.projects WHERE user_id = $1${projUserCast}
+               ) ${orderSql}`,
+              [currentUser.id]
+            );
 
       return jsonResponse(200, { ok: true, scenes: res.rows.map(mapSceneRow) });
     }
@@ -141,6 +191,24 @@ export async function handler(event) {
         });
       }
 
+      const ownership = await checkProjectOwnership(projectId);
+      if (ownership === 'not_found') {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O project_id informado ainda não existe na tabela public.projects.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'PROJECT_NOT_FOUND',
+        });
+      }
+      if (ownership === 'forbidden') {
+        return jsonResponse(403, {
+          ok: false,
+          error: 'Você não tem permissão para criar cenas neste projeto.',
+          code: 'FORBIDDEN',
+        });
+      }
+
       const rawId = typeof body.id === 'string' ? body.id.trim() : '';
       if (rawId && !isValidUuid(rawId)) {
         return jsonResponse(400, {
@@ -148,6 +216,25 @@ export async function handler(event) {
           error: 'O campo id da cena deve ser um UUID válido.',
           code: 'INVALID_UUID',
         });
+      }
+      if (rawId) {
+        const sidCast = isUuidColumn(scenesMeta, 'id') ? '::uuid' : '';
+        const existingScene = await pool.query(
+          `SELECT project_id FROM public.scenes WHERE id = $1${sidCast} LIMIT 1`,
+          [rawId]
+        );
+        if (existingScene.rowCount > 0) {
+          const curOwnership = await checkProjectOwnership(
+            existingScene.rows[0].project_id ? String(existingScene.rows[0].project_id) : ''
+          );
+          if (curOwnership !== 'ok') {
+            return jsonResponse(403, {
+              ok: false,
+              error: 'Você não tem permissão para alterar esta cena.',
+              code: 'FORBIDDEN',
+            });
+          }
+        }
       }
       const id = rawId || generateUuid();
 
@@ -232,6 +319,17 @@ export async function handler(event) {
             code: 'INVALID_UUID',
           });
         }
+        const reorderOwnership = await checkProjectOwnership(projectId);
+        if (reorderOwnership === 'not_found') {
+          return jsonResponse(404, { ok: false, error: 'Projeto não encontrado.' });
+        }
+        if (reorderOwnership === 'forbidden') {
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para reordenar cenas deste projeto.',
+            code: 'FORBIDDEN',
+          });
+        }
         const invalidSceneId = body.orderedSceneIds.find((sid) => !isValidUuid(String(sid ?? '').trim()));
         if (invalidSceneId !== undefined) {
           return jsonResponse(400, {
@@ -309,6 +407,14 @@ export async function handler(event) {
         return jsonResponse(404, { ok: false, error: 'Cena não encontrada.' });
       }
       const cur = existing.rows[0];
+      const curOwnership = await checkProjectOwnership(cur.project_id ? String(cur.project_id) : '');
+      if (curOwnership !== 'ok') {
+        return jsonResponse(403, {
+          ok: false,
+          error: 'Você não tem permissão para alterar esta cena.',
+          code: 'FORBIDDEN',
+        });
+      }
 
       const hasDialogue =
         typeof body.hasDialogue === 'boolean'
@@ -421,22 +527,43 @@ export async function handler(event) {
       try {
         await client.query('BEGIN');
 
+        const idCast = isUuidColumn(scenesMeta, 'id') ? '::uuid' : '';
+        const existingScene = await client.query(
+          `SELECT id, project_id FROM public.scenes WHERE id = $1${idCast} LIMIT 1`,
+          [rawId]
+        );
+        if (existingScene.rowCount === 0) {
+          await client.query('ROLLBACK');
+          return jsonResponse(404, { ok: false, error: 'Cena não encontrada.' });
+        }
+        const ownerProjectId = existingScene.rows[0].project_id
+          ? String(existingScene.rows[0].project_id)
+          : '';
+        const ownership = await checkProjectOwnership(ownerProjectId, client);
+        if (ownership !== 'ok') {
+          await client.query('ROLLBACK');
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para excluir esta cena.',
+            code: 'FORBIDDEN',
+          });
+        }
+
         if (assetsMeta.columns.size > 0 && hasColumn(assetsMeta, 'owner_id')) {
           const ownerIdCast = isUuidColumn(assetsMeta, 'owner_id') ? '::uuid' : '';
           if (hasColumn(assetsMeta, 'owner_type')) {
             await client.query(
-              `DELETE FROM public.kinetik_assets WHERE owner_type = 'scene' AND owner_id = $1${ownerIdCast}`,
-              [rawId]
+              `DELETE FROM public.kinetik_assets WHERE owner_type = 'scene' AND owner_id = $1${ownerIdCast} AND project_id = $2${isUuidColumn(assetsMeta, 'project_id') ? '::uuid' : ''}`,
+              [rawId, ownerProjectId]
             );
           } else {
             await client.query(
-              `DELETE FROM public.kinetik_assets WHERE owner_id = $1${ownerIdCast}`,
-              [rawId]
+              `DELETE FROM public.kinetik_assets WHERE owner_id = $1${ownerIdCast} AND project_id = $2${isUuidColumn(assetsMeta, 'project_id') ? '::uuid' : ''}`,
+              [rawId, ownerProjectId]
             );
           }
         }
 
-        const idCast = isUuidColumn(scenesMeta, 'id') ? '::uuid' : '';
         const deleted = await client.query(
           `DELETE FROM public.scenes WHERE id = $1${idCast} RETURNING id, project_id`,
           [rawId]

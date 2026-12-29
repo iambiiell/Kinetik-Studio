@@ -11,6 +11,7 @@ import {
   isUuidColumn,
   mapCharacterRow,
 } from './_lib/db.mjs';
+import { requireAuth } from './_lib/auth.mjs';
 import {
   dbErrorResponse,
   generateUuid,
@@ -62,6 +63,12 @@ export async function handler(event) {
     return { statusCode: 204, headers: {}, body: '' };
   }
 
+  const auth = requireAuth(event);
+  if (!auth.ok) {
+    return auth.response;
+  }
+  const currentUser = auth.user;
+
   if (!isDatabaseConfigured()) {
     return jsonResponse(503, {
       ok: false,
@@ -80,11 +87,22 @@ export async function handler(event) {
   }
 
   try {
-    // Em GET, evita rodar DDL desnecessário se public.characters já existir
-    let charMeta = await getTableMeta(pool, 'characters');
-    if (method !== 'GET' || charMeta.columns.size === 0) {
+    // Em GET, evita rodar DDL desnecessário se tabelas já existirem com user_id
+    let [charMeta, projectsMeta] = await Promise.all([
+      getTableMeta(pool, 'characters'),
+      getTableMeta(pool, 'projects'),
+    ]);
+    if (
+      method !== 'GET' ||
+      charMeta.columns.size === 0 ||
+      projectsMeta.columns.size === 0 ||
+      !hasColumn(projectsMeta, 'user_id')
+    ) {
       await ensureSchema(pool);
-      charMeta = await getTableMeta(pool, 'characters', true);
+      [charMeta, projectsMeta] = await Promise.all([
+        getTableMeta(pool, 'characters', true),
+        getTableMeta(pool, 'projects', true),
+      ]);
     }
 
     if (charMeta.columns.size === 0) {
@@ -95,6 +113,23 @@ export async function handler(event) {
         detail: 'A tabela public.characters não existe ou não possui colunas visíveis no schema public.',
       });
     }
+
+    const projIdCast = isUuidColumn(projectsMeta, 'id') ? '::uuid' : '';
+    const projUserCast = isUuidColumn(projectsMeta, 'user_id') ? '::uuid' : '';
+    const charProjCast = isUuidColumn(charMeta, 'project_id') ? '::uuid' : '';
+
+    const checkProjectOwnership = async (projectId, dbClient = pool) => {
+      if (!projectId || projectsMeta.columns.size === 0 || !hasColumn(projectsMeta, 'id')) {
+        return 'not_found';
+      }
+      const res = await dbClient.query(
+        `SELECT user_id FROM public.projects WHERE id = $1${projIdCast} LIMIT 1`,
+        [projectId]
+      );
+      if (res.rowCount === 0) return 'not_found';
+      if (String(res.rows[0].user_id || '') !== currentUser.id) return 'forbidden';
+      return 'ok';
+    };
 
     if (method === 'GET') {
       const CHARACTER_SELECT_CANDIDATES = [
@@ -132,8 +167,12 @@ export async function handler(event) {
         }
         const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
         const res = await pool.query(
-          `SELECT ${charSelect} FROM public.characters WHERE id = $1${idCast}`,
-          [rawId]
+          `SELECT ${charSelect} FROM public.characters
+           WHERE id = $1${idCast}
+             AND project_id${charProjCast} IN (
+               SELECT id${projIdCast} FROM public.projects WHERE user_id = $2${projUserCast}
+             )`,
+          [rawId, currentUser.id]
         );
         if (res.rowCount === 0) {
           return jsonResponse(404, { ok: false, error: 'Personagem não encontrado.' });
@@ -163,20 +202,37 @@ export async function handler(event) {
         });
       }
 
+      if (filterProjectId) {
+        const ownership = await checkProjectOwnership(filterProjectId);
+        if (ownership === 'forbidden') {
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para acessar personagens deste projeto.',
+            code: 'FORBIDDEN',
+          });
+        }
+        if (ownership === 'not_found') {
+          return jsonResponse(200, { ok: true, characters: [] });
+        }
+      }
+
       const orderSql = buildOrderByClause(charMeta, [
         ['created_at', 'ASC'],
         ['name', 'ASC'],
       ]);
-      const whereByProject =
+      const res =
         filterProjectId && hasColumn(charMeta, 'project_id')
-          ? `WHERE project_id = $1${isUuidColumn(charMeta, 'project_id') ? '::uuid' : ''}`
-          : '';
-      const res = whereByProject
-        ? await pool.query(
-            `SELECT ${charSelect} FROM public.characters ${whereByProject} ${orderSql}`,
-            [filterProjectId]
-          )
-        : await pool.query(`SELECT ${charSelect} FROM public.characters ${orderSql}`);
+          ? await pool.query(
+              `SELECT ${charSelect} FROM public.characters WHERE project_id = $1${charProjCast} ${orderSql}`,
+              [filterProjectId]
+            )
+          : await pool.query(
+              `SELECT ${charSelect} FROM public.characters
+               WHERE project_id${charProjCast} IN (
+                 SELECT id${projIdCast} FROM public.projects WHERE user_id = $1${projUserCast}
+               ) ${orderSql}`,
+              [currentUser.id]
+            );
       try {
         const characters = res.rows.map((row) => mapCharacterRow(row));
         return jsonResponse(200, { ok: true, characters });
@@ -190,8 +246,7 @@ export async function handler(event) {
       }
     }
 
-    const [projectsMeta, scenesMeta, assetsMeta] = await Promise.all([
-      getTableMeta(pool, 'projects'),
+    const [scenesMeta, assetsMeta] = await Promise.all([
       getTableMeta(pool, 'scenes'),
       getTableMeta(pool, 'kinetik_assets'),
     ]);
@@ -203,18 +258,6 @@ export async function handler(event) {
         return '';
       }
       return trimmed;
-    };
-
-    const projectExists = async (projectId) => {
-      if (!projectId || projectsMeta.columns.size === 0 || !hasColumn(projectsMeta, 'id')) {
-        return true;
-      }
-      const projIdCast = isUuidColumn(projectsMeta, 'id') ? '::uuid' : '';
-      const check = await pool.query(
-        `SELECT 1 FROM public.projects WHERE id = $1${projIdCast} LIMIT 1`,
-        [projectId]
-      );
-      return check.rowCount > 0;
     };
 
     if (method === 'POST') {
@@ -255,14 +298,47 @@ export async function handler(event) {
           code: 'VALIDATION_ERROR',
         });
       }
-      if (rawProjectId && !(await projectExists(rawProjectId))) {
-        return jsonResponse(400, {
-          ok: false,
-          error: 'O project_id informado ainda não existe na tabela public.projects.',
-          field: 'project_id',
-          column: 'project_id',
-          code: 'PROJECT_NOT_FOUND',
-        });
+      if (rawProjectId) {
+        const ownership = await checkProjectOwnership(rawProjectId);
+        if (ownership === 'not_found') {
+          return jsonResponse(400, {
+            ok: false,
+            error: 'O project_id informado ainda não existe na tabela public.projects.',
+            field: 'project_id',
+            column: 'project_id',
+            code: 'PROJECT_NOT_FOUND',
+          });
+        }
+        if (ownership === 'forbidden') {
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para adicionar personagens neste projeto.',
+            field: 'project_id',
+            column: 'project_id',
+            code: 'FORBIDDEN',
+          });
+        }
+      }
+
+      if (rawId) {
+        const charIdCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
+        const existingChar = await pool.query(
+          `SELECT project_id FROM public.characters WHERE id = $1${charIdCast} LIMIT 1`,
+          [rawId]
+        );
+        if (existingChar.rowCount > 0) {
+          const curPid = existingChar.rows[0].project_id
+            ? String(existingChar.rows[0].project_id)
+            : '';
+          const curOwnership = await checkProjectOwnership(curPid);
+          if (curOwnership !== 'ok') {
+            return jsonResponse(403, {
+              ok: false,
+              error: 'Você não tem permissão para alterar este personagem.',
+              code: 'FORBIDDEN',
+            });
+          }
+        }
       }
 
       const name = sanitizeString(body.name, 140);
@@ -379,14 +455,26 @@ export async function handler(event) {
           code: 'VALIDATION_ERROR',
         });
       }
-      if (rawProjectId && !(await projectExists(rawProjectId))) {
-        return jsonResponse(400, {
-          ok: false,
-          error: 'O project_id informado ainda não existe na tabela public.projects.',
-          field: 'project_id',
-          column: 'project_id',
-          code: 'PROJECT_NOT_FOUND',
-        });
+      if (rawProjectId) {
+        const ownership = await checkProjectOwnership(rawProjectId);
+        if (ownership === 'not_found') {
+          return jsonResponse(400, {
+            ok: false,
+            error: 'O project_id informado ainda não existe na tabela public.projects.',
+            field: 'project_id',
+            column: 'project_id',
+            code: 'PROJECT_NOT_FOUND',
+          });
+        }
+        if (ownership === 'forbidden') {
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para vincular personagens a este projeto.',
+            field: 'project_id',
+            column: 'project_id',
+            code: 'FORBIDDEN',
+          });
+        }
       }
 
       const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
@@ -398,6 +486,23 @@ export async function handler(event) {
         return jsonResponse(404, { ok: false, error: 'Personagem não encontrado.' });
       }
       const cur = existing.rows[0];
+      const curProjectId = cur.project_id ? String(cur.project_id) : '';
+      if (curProjectId) {
+        const curOwnership = await checkProjectOwnership(curProjectId);
+        if (curOwnership === 'forbidden') {
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para alterar este personagem.',
+            code: 'FORBIDDEN',
+          });
+        }
+      } else {
+        return jsonResponse(403, {
+          ok: false,
+          error: 'Você não tem permissão para alterar este personagem.',
+          code: 'FORBIDDEN',
+        });
+      }
 
       const patch = {};
       if (rawProjectId) {
@@ -493,40 +598,66 @@ export async function handler(event) {
       try {
         await client.query('BEGIN');
 
+        const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
+        const existingChar = await client.query(
+          `SELECT id, project_id FROM public.characters WHERE id = $1${idCast} LIMIT 1`,
+          [rawId]
+        );
+        if (existingChar.rowCount === 0) {
+          await client.query('COMMIT');
+          return jsonResponse(200, { ok: true, id: rawId, alreadyDeleted: true });
+        }
+
+        const ownerProjectId = existingChar.rows[0].project_id
+          ? String(existingChar.rows[0].project_id)
+          : '';
+        const ownership = await checkProjectOwnership(ownerProjectId, client);
+        if (ownership !== 'ok') {
+          await client.query('ROLLBACK');
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para excluir este personagem.',
+            code: 'FORBIDDEN',
+          });
+        }
+
         // Desvincula referências de assets do personagem se owner_id existir
         if (assetsMeta.columns.size > 0 && hasColumn(assetsMeta, 'owner_id')) {
           const ownerIdCast = isUuidColumn(assetsMeta, 'owner_id') ? '::uuid' : '';
           if (hasColumn(assetsMeta, 'owner_type')) {
             await client.query(
-              `DELETE FROM public.kinetik_assets WHERE owner_type = 'character' AND owner_id = $1${ownerIdCast}`,
-              [rawId]
+              `DELETE FROM public.kinetik_assets WHERE owner_type = 'character' AND owner_id = $1${ownerIdCast} AND project_id = $2${isUuidColumn(assetsMeta, 'project_id') ? '::uuid' : ''}`,
+              [rawId, ownerProjectId]
             );
           } else {
             await client.query(
-              `DELETE FROM public.kinetik_assets WHERE owner_id = $1${ownerIdCast}`,
-              [rawId]
+              `DELETE FROM public.kinetik_assets WHERE owner_id = $1${ownerIdCast} AND project_id = $2${isUuidColumn(assetsMeta, 'project_id') ? '::uuid' : ''}`,
+              [rawId, ownerProjectId]
             );
           }
         }
 
-        // Remove o personagem das cenas onde estiver vinculado (JSONB array)
+        // Remove o personagem das cenas do usuário onde estiver vinculado (JSONB array)
         if (
           scenesMeta.columns.size > 0 &&
           hasColumn(scenesMeta, 'character_ids') &&
           scenesMeta.types.get('character_ids') === 'jsonb'
         ) {
+          const spidCast = isUuidColumn(scenesMeta, 'project_id') ? '::uuid' : '';
           await client.query(
             `UPDATE public.scenes
              SET character_ids = COALESCE(
                (SELECT jsonb_agg(elem) FROM jsonb_array_elements(character_ids) AS elem WHERE elem <> to_jsonb($1::text)),
                '[]'::jsonb
              )
-             WHERE character_ids @> to_jsonb(ARRAY[$1::text])`,
-            [rawId]
+             WHERE project_id${spidCast} IN (
+               SELECT id${projIdCast} FROM public.projects WHERE user_id = $2${projUserCast}
+             )
+               AND character_ids @> to_jsonb(ARRAY[$1::text])`,
+            [rawId, currentUser.id]
           );
         }
 
-        const idCast = isUuidColumn(charMeta, 'id') ? '::uuid' : '';
         const deleted = await client.query(
           `DELETE FROM public.characters WHERE id = $1${idCast} RETURNING id`,
           [rawId]

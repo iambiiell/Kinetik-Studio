@@ -9,6 +9,7 @@ import {
   isUuidColumn,
   mapAssetRow,
 } from './_lib/db.mjs';
+import { requireAuth } from './_lib/auth.mjs';
 import {
   dbErrorResponse,
   generateUuid,
@@ -47,6 +48,12 @@ export async function handler(event) {
     return { statusCode: 204, headers: {}, body: '' };
   }
 
+  const auth = requireAuth(event);
+  if (!auth.ok) {
+    return auth.response;
+  }
+  const currentUser = auth.user;
+
   if (!isDatabaseConfigured()) {
     return jsonResponse(503, {
       ok: false,
@@ -66,7 +73,10 @@ export async function handler(event) {
 
   try {
     await ensureSchema(pool);
-    const meta = await getTableMeta(pool, 'kinetik_assets');
+    const [meta, projMeta] = await Promise.all([
+      getTableMeta(pool, 'kinetik_assets'),
+      getTableMeta(pool, 'projects'),
+    ]);
 
     if (meta.columns.size === 0) {
       return jsonResponse(500, {
@@ -76,6 +86,23 @@ export async function handler(event) {
       });
     }
 
+    const projIdCast = isUuidColumn(projMeta, 'id') ? '::uuid' : '';
+    const projUserCast = isUuidColumn(projMeta, 'user_id') ? '::uuid' : '';
+    const assetProjCast = isUuidColumn(meta, 'project_id') ? '::uuid' : '';
+
+    const checkProjectOwnership = async (projectId) => {
+      if (!projectId || projMeta.columns.size === 0 || !hasColumn(projMeta, 'id')) {
+        return 'not_found';
+      }
+      const res = await pool.query(
+        `SELECT user_id FROM public.projects WHERE id = $1${projIdCast} LIMIT 1`,
+        [projectId]
+      );
+      if (res.rowCount === 0) return 'not_found';
+      if (String(res.rows[0].user_id || '') !== currentUser.id) return 'forbidden';
+      return 'ok';
+    };
+
     if (method === 'GET') {
       const ownerType = sanitizeString(
         getQueryParam(event, 'ownerType') || getQueryParam(event, 'owner_type'),
@@ -84,8 +111,10 @@ export async function handler(event) {
       const ownerId = getQueryParam(event, 'ownerId') || getQueryParam(event, 'owner_id');
       const projectId = getQueryParam(event, 'projectId') || getQueryParam(event, 'project_id');
 
-      const clauses = [];
-      const params = [];
+      const params = [currentUser.id];
+      const clauses = [
+        `project_id${assetProjCast} IN (SELECT id${projIdCast} FROM public.projects WHERE user_id = $1${projUserCast})`,
+      ];
 
       if (ownerType && VALID_OWNER_TYPES.has(ownerType) && hasColumn(meta, 'owner_type')) {
         params.push(ownerType);
@@ -111,12 +140,22 @@ export async function handler(event) {
             code: 'INVALID_UUID',
           });
         }
+        const ownership = await checkProjectOwnership(projectId);
+        if (ownership === 'forbidden') {
+          return jsonResponse(403, {
+            ok: false,
+            error: 'Você não tem permissão para acessar assets deste projeto.',
+            code: 'FORBIDDEN',
+          });
+        }
+        if (ownership === 'not_found') {
+          return jsonResponse(200, { ok: true, assets: [] });
+        }
         params.push(projectId);
-        const cast = isUuidColumn(meta, 'project_id') ? '::uuid' : '';
-        clauses.push(`project_id = $${params.length}${cast}`);
+        clauses.push(`project_id = $${params.length}${assetProjCast}`);
       }
 
-      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const whereSql = `WHERE ${clauses.join(' AND ')}`;
       const orderSql = buildOrderByClause(meta, [['created_at', 'DESC']]);
       const res = await pool.query(
         `SELECT * FROM public.kinetik_assets ${whereSql} ${orderSql} LIMIT 200`,
@@ -174,12 +213,58 @@ export async function handler(event) {
       }
 
       const rawProjectId = String(body.projectId ?? body.project_id ?? '').trim();
-      if (rawProjectId && !isValidUuid(rawProjectId)) {
+      if (!rawProjectId) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Informe o projectId do asset.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      if (!isValidUuid(rawProjectId)) {
         return jsonResponse(400, {
           ok: false,
           error: 'O campo projectId deve ser um UUID válido.',
           code: 'INVALID_UUID',
         });
+      }
+      const ownership = await checkProjectOwnership(rawProjectId);
+      if (ownership === 'not_found') {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O project_id informado ainda não existe na tabela public.projects.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'PROJECT_NOT_FOUND',
+        });
+      }
+      if (ownership === 'forbidden') {
+        return jsonResponse(403, {
+          ok: false,
+          error: 'Você não tem permissão para criar assets neste projeto.',
+          code: 'FORBIDDEN',
+        });
+      }
+
+      if (rawId) {
+        const aidCast = isUuidColumn(meta, 'id') ? '::uuid' : '';
+        const existingAsset = await pool.query(
+          `SELECT project_id FROM public.kinetik_assets WHERE id = $1${aidCast} LIMIT 1`,
+          [rawId]
+        );
+        if (existingAsset.rowCount > 0) {
+          const curOwnership = await checkProjectOwnership(
+            existingAsset.rows[0].project_id ? String(existingAsset.rows[0].project_id) : ''
+          );
+          if (curOwnership !== 'ok') {
+            return jsonResponse(403, {
+              ok: false,
+              error: 'Você não tem permissão para alterar este asset.',
+              code: 'FORBIDDEN',
+            });
+          }
+        }
       }
 
       const rawOwnerId = String(body.ownerId ?? body.owner_id ?? '').trim();
@@ -236,6 +321,24 @@ export async function handler(event) {
       }
 
       const idCast = isUuidColumn(meta, 'id') ? '::uuid' : '';
+      const existingAsset = await pool.query(
+        `SELECT id, project_id FROM public.kinetik_assets WHERE id = $1${idCast} LIMIT 1`,
+        [rawId]
+      );
+      if (existingAsset.rowCount === 0) {
+        return jsonResponse(404, { ok: false, error: 'Metadado de asset não encontrado.' });
+      }
+      const curOwnership = await checkProjectOwnership(
+        existingAsset.rows[0].project_id ? String(existingAsset.rows[0].project_id) : ''
+      );
+      if (curOwnership !== 'ok') {
+        return jsonResponse(403, {
+          ok: false,
+          error: 'Você não tem permissão para remover este asset.',
+          code: 'FORBIDDEN',
+        });
+      }
+
       const deleted = await pool.query(
         `DELETE FROM public.kinetik_assets WHERE id = $1${idCast} RETURNING id`,
         [rawId]

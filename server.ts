@@ -4,6 +4,10 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { handler as assetsHandler } from './netlify/functions/assets.mjs';
+import { handler as authLoginHandler } from './netlify/functions/auth-login.mjs';
+import { handler as authLogoutHandler } from './netlify/functions/auth-logout.mjs';
+import { handler as authMeHandler } from './netlify/functions/auth-me.mjs';
+import { handler as authRegisterHandler } from './netlify/functions/auth-register.mjs';
 import { handler as charactersGenerateHandler } from './netlify/functions/characters-generate.mjs';
 import { handler as charactersHandler } from './netlify/functions/characters.mjs';
 import { handler as healthHandler } from './netlify/functions/health.mjs';
@@ -30,7 +34,7 @@ type NetlifyResponse = {
   body?: string;
 };
 
-function adaptHandler(fn: (event: NetlifyEvent) => Promise<NetlifyResponse>) {
+function adaptHandler(fn: (event: NetlifyEvent) => Promise<NetlifyResponse | undefined>) {
   return async (req: Request, res: Response) => {
     const queryStringParameters: Record<string, string> = {};
     for (const [key, value] of Object.entries(req.query || {})) {
@@ -57,6 +61,10 @@ function adaptHandler(fn: (event: NetlifyEvent) => Promise<NetlifyResponse>) {
 
     try {
       const result = await fn(event);
+      if (!result) {
+        res.status(500).json({ ok: false, error: 'Resposta vazia do handler.' });
+        return;
+      }
       if (result.headers) {
         for (const [header, value] of Object.entries(result.headers)) {
           res.setHeader(header, value);
@@ -75,6 +83,10 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   app.all('/api/health', adaptHandler(healthHandler));
+  app.all('/api/auth/register', adaptHandler(authRegisterHandler));
+  app.all('/api/auth/login', adaptHandler(authLoginHandler));
+  app.all('/api/auth/logout', adaptHandler(authLogoutHandler));
+  app.all('/api/auth/me', adaptHandler(authMeHandler));
   app.all('/api/projects', adaptHandler(projectsHandler));
   app.all('/api/characters/generate', adaptHandler(charactersGenerateHandler));
   app.all('/api/characters', adaptHandler(charactersHandler));
