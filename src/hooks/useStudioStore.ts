@@ -82,12 +82,14 @@ export function useStudioStore() {
   const [syncMessage, setSyncMessage] = useState<string>('Verificando rotas /api/*...');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [pendingSyncIds, setPendingSyncIds] = useState<string[]>([]);
+  const [isRestoringDemo, setIsRestoringDemo] = useState(false);
 
   const providers = useMemo(() => createProviders(), []);
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
   const debounceTimersRef = useRef<Map<string, number>>(new Map());
   const hasBootHydratedRef = useRef(false);
   const persistedProjectIdsRef = useRef<Set<string>>(new Set());
+  const persistedCharacterIdsRef = useRef<Set<string>>(new Set());
   const stateRef = useRef(state);
   const syncStatusRef = useRef<SyncStatus>(syncStatus);
   stateRef.current = state;
@@ -247,8 +249,9 @@ export function useStudioStore() {
       let remoteProjects = projRes.data?.projects ?? [];
       let remoteCharacters = charRes.data?.characters ?? [];
 
-      // Registra imediatamente os projetos já persistidos no banco
+      // Registra imediatamente os projetos e personagens já persistidos no banco
       persistedProjectIdsRef.current = new Set(remoteProjects.map((p) => p.id));
+      persistedCharacterIdsRef.current = new Set(remoteCharacters.map((c) => c.id));
 
       // Caso o banco esteja vazio na primeira conexão, popula projects PRIMEIRO e depois characters com project_id válido
       if (remoteProjects.length === 0 && remoteCharacters.length === 0) {
@@ -291,6 +294,7 @@ export function useStudioStore() {
             return;
           }
           remoteCharacters = seedChars.map((r, i) => r.data?.character ?? { ...seeded.characters[i], projectId: seedProjectId });
+          persistedCharacterIdsRef.current = new Set(remoteCharacters.map((c) => c.id));
         }
       }
 
@@ -648,6 +652,7 @@ export function useStudioStore() {
               fallbackError: 'Falha ao salvar personagem no Aiven.',
             })
           ) {
+            persistedCharacterIdsRef.current.add(newChar.id);
             notify(`Personagem "${newChar.name}" salvo no Aiven.`, 'success');
           }
         });
@@ -706,8 +711,14 @@ export function useStudioStore() {
 
   const deleteCharacter = useCallback(
     (characterId: string) => {
+      if (isRestoringDemo) {
+        notify('Aguarde a restauração do exemplo finalizar antes de excluir personagens.', 'info');
+        return;
+      }
+
       const prevCharacters = stateRef.current.characters;
       const prevProjects = stateRef.current.projects;
+      const wasKnownInDb = persistedCharacterIdsRef.current.has(characterId);
 
       setState((prev) => ({
         ...prev,
@@ -720,31 +731,50 @@ export function useStudioStore() {
           })),
         })),
       }));
+      clearPendingSync(characterId);
+      persistedCharacterIdsRef.current.delete(characterId);
 
       if (syncStatusRef.current !== 'conectado') {
         notify('Personagem removido (modo local).', 'info');
         return;
       }
 
+      // Se não for um UUID válido ou nunca foi persistido no banco, apenas remove do estado local
+      if (!isValidUuid(characterId) || (!wasKnownInDb && pendingSyncIds.includes(characterId))) {
+        notify('Personagem removido localmente.', 'info');
+        return;
+      }
+
       void aivenSync.deleteCharacter(characterId).then((res) => {
-        if (
-          handleWriteResult(res, {
-            fallbackError: 'Falha ao remover personagem no Aiven.',
-          })
-        ) {
+        // DELETE idempotente: 200 ou 404 significam que o item já não existe no Aiven
+        if (res.ok || res.status === 404) {
           clearPendingSync(characterId);
+          persistedCharacterIdsRef.current.delete(characterId);
+          if (res.ok) {
+            setSyncStatus('conectado');
+            setSyncHttpStatus(res.status || 200);
+            setSyncMessage('Sincronizado via /api/* com o Aiven');
+            setLastSyncedAt(new Date().toISOString());
+          }
           notify('Personagem removido da biblioteca.', 'info');
-        } else {
-          // Reverte na UI para manter consistência com o banco
-          setState((prev) => ({
-            ...prev,
-            characters: prevCharacters,
-            projects: prevProjects,
-          }));
+          return;
         }
+
+        handleWriteResult(res, {
+          fallbackError: 'Falha ao remover personagem no Aiven.',
+        });
+        // Reverte na UI somente em erros reais de banco/rede
+        if (wasKnownInDb) {
+          persistedCharacterIdsRef.current.add(characterId);
+        }
+        setState((prev) => ({
+          ...prev,
+          characters: prevCharacters,
+          projects: prevProjects,
+        }));
       });
     },
-    [clearPendingSync, handleWriteResult, notify]
+    [clearPendingSync, handleWriteResult, isRestoringDemo, notify, pendingSyncIds]
   );
 
   // --- Cenas ---
@@ -1351,16 +1381,63 @@ export function useStudioStore() {
     controllersRef.current.forEach((ctrl) => ctrl.abort());
     controllersRef.current.clear();
     setJobs([]);
-    const seeded = createInitialDemoState();
+
+    // Gera UUIDs reais novos para projetos, cenas e personagens (evita colidir com IDs de exemplo já removidos)
+    const rawSeed = createInitialDemoState();
+    const charIdMap = new Map<string, string>();
+    const freshCharacters: Character[] = rawSeed.characters.map((c) => {
+      const newId = makeUuid();
+      charIdMap.set(c.id, newId);
+      return {
+        ...c,
+        id: newId,
+        images: c.images.map((img) => ({ ...img, id: makeUuid() })),
+      };
+    });
+    const freshProjects: VideoProject[] = rawSeed.projects.map((p) => {
+      const newProjId = makeUuid();
+      return {
+        ...p,
+        id: newProjId,
+        scenes: p.scenes.map((s) => ({
+          ...s,
+          id: makeUuid(),
+          characterIds: s.characterIds.map((oldId) => charIdMap.get(oldId) ?? oldId),
+          assets: { ...s.assets },
+        })),
+      };
+    });
+    const seedProjectId = freshProjects[0]?.id;
+    const seededWithProj: StudioDatabaseState = {
+      ...rawSeed,
+      activeProjectId: seedProjectId ?? null,
+      projects: freshProjects,
+      characters: freshCharacters.map((c) => ({ ...c, projectId: seedProjectId })),
+    };
+
+    if (syncStatusRef.current !== 'conectado') {
+      persistedProjectIdsRef.current = new Set();
+      persistedCharacterIdsRef.current = new Set();
+      setState((prev) => ({
+        ...seededWithProj,
+        simulateFailureMode: prev.simulateFailureMode,
+        providerSettings: prev.providerSettings,
+      }));
+      notify('Projeto de demonstração restaurado (modo local).', 'info');
+      return;
+    }
+
+    setIsRestoringDemo(true);
     setState((prev) => ({
-      ...seeded,
+      ...seededWithProj,
       simulateFailureMode: prev.simulateFailureMode,
       providerSettings: prev.providerSettings,
     }));
-    if (syncStatusRef.current === 'conectado') {
-      void (async () => {
+
+    void (async () => {
+      try {
         const projResults = await Promise.all(
-          seeded.projects.map((p) => aivenSync.createProject(p))
+          freshProjects.map((p) => aivenSync.createProject(p))
         );
         const failedProj = projResults.find((r) => !r.ok);
         if (failedProj) {
@@ -1369,13 +1446,18 @@ export function useStudioStore() {
           });
           return;
         }
-        const seedProjectId = projResults[0]?.data?.project?.id ?? seeded.projects[0]?.id;
-        persistedProjectIdsRef.current = new Set(
-          projResults.map((r, i) => r.data?.project?.id ?? seeded.projects[i].id)
-        );
+        const persistedProjects = projResults.map((r, i) => r.data?.project ?? freshProjects[i]);
+        const realProjectId = persistedProjects[0]?.id ?? seedProjectId;
+        persistedProjectIdsRef.current = new Set(persistedProjects.map((p) => p.id));
+
+        if (!realProjectId || !isValidUuid(realProjectId)) {
+          notify('Projeto restaurado localmente sem project_id válido no Aiven.', 'info');
+          return;
+        }
+
         const charResults = await Promise.all(
-          seeded.characters.map((c) =>
-            aivenSync.upsertCharacter({ ...c, projectId: seedProjectId }, seedProjectId)
+          freshCharacters.map((c) =>
+            aivenSync.upsertCharacter({ ...c, projectId: realProjectId }, realProjectId)
           )
         );
         const failedChar = charResults.find((r) => !r.ok);
@@ -1383,16 +1465,36 @@ export function useStudioStore() {
           handleWriteResult(failedChar, {
             fallbackError: 'Falha ao restaurar personagens de exemplo no Aiven.',
           });
-        } else {
-          setPendingSyncIds([]);
-          handleWriteResult(projResults[0], {
-            fallbackError: '',
-            notifyOnError: false,
-          });
+          return;
         }
-      })();
-    }
-    notify('Projeto de demonstração restaurado.', 'info');
+
+        // Mantém os metadados completos locais (role, voice, images) com os UUIDs reais confirmados no banco
+        const confirmedChars = freshCharacters.map((c, i) => ({
+          ...c,
+          id: charResults[i].data?.character?.id || c.id,
+          projectId: realProjectId,
+        }));
+        persistedCharacterIdsRef.current = new Set(confirmedChars.map((c) => c.id));
+        setState((prev) => ({
+          ...prev,
+          activeProjectId: realProjectId,
+          projects: persistedProjects.map((p, idx) => ({
+            ...freshProjects[idx],
+            ...p,
+            scenes: p.scenes && p.scenes.length > 0 ? p.scenes : freshProjects[idx].scenes,
+          })),
+          characters: confirmedChars,
+        }));
+        setPendingSyncIds([]);
+        handleWriteResult(projResults[0], {
+          fallbackError: '',
+          notifyOnError: false,
+        });
+        notify('Exemplo restaurado e sincronizado no Aiven com novos UUIDs.', 'success');
+      } finally {
+        setIsRestoringDemo(false);
+      }
+    })();
   }, [handleWriteResult, notify]);
 
   const activeJobsCount = useMemo(
@@ -1412,6 +1514,7 @@ export function useStudioStore() {
     lastSyncedAt,
     pendingSyncIds,
     pendingSyncCount: pendingSyncIds.length,
+    isRestoringDemo,
     retrySync,
     dismissToast,
     setActiveProjectId,

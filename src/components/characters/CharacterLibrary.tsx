@@ -34,6 +34,7 @@ interface CharacterLibraryProps {
   ) => void;
   onDeleteCharacter: (characterId: string) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
+  isRestoringDemo?: boolean;
 }
 
 const ANGLES: ReferenceAngle[] = ['frontal', 'perfil', 'tres_quartos'];
@@ -50,6 +51,7 @@ export function CharacterLibrary({
   onUpdateCharacter,
   onDeleteCharacter,
   onNotify,
+  isRestoringDemo = false,
 }: CharacterLibraryProps) {
   const [selectedId, setSelectedId] = useState<string | null>(characters[0]?.id ?? null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -521,13 +523,14 @@ export function CharacterLibrary({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
+                      disabled={isRestoringDemo}
                       onClick={() => {
                         onDeleteCharacter(selected.id);
                         setConfirmDelete(false);
                       }}
-                      className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 transition-colors"
+                      className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-45 transition-colors"
                     >
-                      Confirmar exclusão
+                      {isRestoringDemo ? 'Sincronizando...' : 'Confirmar exclusão'}
                     </button>
                     <button
                       type="button"
@@ -540,11 +543,16 @@ export function CharacterLibrary({
                 ) : (
                   <button
                     type="button"
+                    disabled={isRestoringDemo}
                     onClick={() => setConfirmDelete(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#233552] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-rose-400 hover:border-rose-500/40 transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#233552] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-rose-400 hover:border-rose-500/40 disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>Excluir</span>
+                    {isRestoringDemo ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    <span>{isRestoringDemo ? 'Sincronizando...' : 'Excluir'}</span>
                   </button>
                 )}
               </div>

@@ -108,6 +108,7 @@ export default function App() {
               onUpdateCharacter={store.updateCharacter}
               onDeleteCharacter={store.deleteCharacter}
               onNotify={store.notify}
+              isRestoringDemo={store.isRestoringDemo}
             />
           )}
 

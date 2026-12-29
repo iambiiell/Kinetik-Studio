@@ -531,13 +531,14 @@ export async function handler(event) {
           `DELETE FROM public.characters WHERE id = $1${idCast} RETURNING id`,
           [rawId]
         );
-        if (deleted.rowCount === 0) {
-          await client.query('ROLLBACK');
-          return jsonResponse(404, { ok: false, error: 'Personagem não encontrado.' });
-        }
+        const alreadyDeleted = deleted.rowCount === 0;
 
         await client.query('COMMIT');
-        return jsonResponse(200, { ok: true, id: String(deleted.rows[0].id) });
+        return jsonResponse(200, {
+          ok: true,
+          id: alreadyDeleted ? rawId : String(deleted.rows[0].id),
+          ...(alreadyDeleted ? { alreadyDeleted: true } : {}),
+        });
       } catch (txErr) {
         await client.query('ROLLBACK').catch(() => {});
         throw txErr;
