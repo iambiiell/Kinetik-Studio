@@ -70,7 +70,7 @@ function slugifyVoiceId(name) {
 
 function extractLabeledField(text, labels) {
   const escaped = labels.map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-  const regex = new RegExp(`(?:^|\\n)\\s*(?:${escaped})\\s*[:\\-]\\s*([^\\n]+)`, 'i');
+  const regex = new RegExp(`(?:^|\\n)\\s*(?:[-*•]+\\s*)?(?:${escaped})\\s*[:\\-]\\s*([^\\n]+)`, 'i');
   const match = text.match(regex);
   return match ? match[1].trim() : '';
 }
@@ -79,13 +79,25 @@ function parseCharacterFallback(text, current = null, mode = 'adjust') {
   const keepCurrent = mode !== 'create' && current && typeof current === 'object';
   const base = keepCurrent ? current : {};
 
-  let name = extractLabeledField(text, ['nome', 'name', 'personagem']);
+  let name = extractLabeledField(text, ['nome do personagem', 'nome', 'name', 'personagem']);
   if (!name) {
     const named = text.match(/\b(?:chamado|chamada|nome\s+de|personagem)\s+([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+)?)/);
     if (named) name = named[1].trim();
   }
 
-  let role = extractLabeledField(text, ['papel', 'função', 'funcao', 'role', 'arquétipo', 'arquetipo']);
+  let role = extractLabeledField(text, [
+    'função / papel na narrativa',
+    'funcao / papel na narrativa',
+    'função / papel',
+    'funcao / papel',
+    'papel narrativo',
+    'papel',
+    'função',
+    'funcao',
+    'role',
+    'arquétipo',
+    'arquetipo',
+  ]);
   if (!role) {
     const roleMatch = text.match(
       /\b(detetive|astrofísic[oa]|cientista|jornalista|professora?|médic[oa]|engenheir[oa]|apresentadora?|narradora?|protagonista|vilã?o|investigadora?|piloto|chef|arquiteta?|exploradora?|guerreir[oa])\b[^.,;\n]*/i
@@ -94,6 +106,8 @@ function parseCharacterFallback(text, current = null, mode = 'adjust') {
   }
 
   const physical = extractLabeledField(text, [
+    'descrição física fixa',
+    'descricao fisica fixa',
     'aparência',
     'aparencia',
     'descrição física',
@@ -101,18 +115,44 @@ function parseCharacterFallback(text, current = null, mode = 'adjust') {
     'físico',
     'fisico',
     'physicalDescription',
+    'physical_description',
   ]);
   const style = extractLabeledField(text, [
+    'prompt de estilo e vestimenta',
+    'estilo e vestimenta',
     'estilo',
     'vestimenta',
     'roupa',
     'figurino',
     'stylePrompt',
+    'style_prompt',
     'iluminação',
     'iluminacao',
   ]);
-  const negative = extractLabeledField(text, ['negative', 'negativo', 'negativePrompt', 'evitar']);
-  const voiceNotes = extractLabeledField(text, ['voz', 'timbre', 'voice', 'voiceNotes']);
+  const negative = extractLabeledField(text, [
+    'negative prompt padrão',
+    'negative prompt padrao',
+    'prompt negativo',
+    'negative prompt',
+    'negative',
+    'negativo',
+    'negativePrompt',
+    'negative_prompt',
+    'evitar',
+  ]);
+  const voiceIdLabel = extractLabeledField(text, ['voice_id do provedor', 'voice_id', 'voiceId', 'id da voz']);
+  const voiceNotes = extractLabeledField(text, [
+    'notas de direção vocal',
+    'notas de direcao vocal',
+    'direção vocal',
+    'direcao vocal',
+    'notas de voz',
+    'voz',
+    'timbre',
+    'voice',
+    'voiceNotes',
+    'voice_notes',
+  ]);
 
   const resolvedName = sanitizeString(name || base.name, 120) || 'Personagem';
   const resolvedRole = sanitizeString(role || base.role, 180) || 'Protagonista da cena';
@@ -139,7 +179,7 @@ function parseCharacterFallback(text, current = null, mode = 'adjust') {
     stylePrompt: resolvedStyle,
     negativePrompt: resolvedNegative,
     voiceId:
-      sanitizeString(base.voiceId, 100)
+      sanitizeString(voiceIdLabel || base.voiceId, 100)
         .toLowerCase()
         .replace(/[^a-z0-9_]/g, '_')
         .replace(/^_+|_+$/g, '') || slugifyVoiceId(resolvedName),

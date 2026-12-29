@@ -14,7 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import { getOrCreateDemoAudioUrl, trimAudioToWav } from '../../services/audio/sampleAudio';
-import { generateCharacterFromText } from '../../services/characters/characterGenerator';
+import {
+  generateCharacterFromText,
+  hasStructuredCharacterLabels,
+  parseCharacterTextLocally,
+} from '../../services/characters/characterGenerator';
 import type { Character, ReferenceAngle } from '../../types/studio';
 import { ANGLE_LABELS } from '../../types/studio';
 import { SafeImage } from '../common/SafeImage';
@@ -254,6 +258,36 @@ export function CharacterLibrary({
     setAdjustError(null);
   };
 
+  const applyParsedFieldsToSelected = (rawText: string) => {
+    if (!selected) return false;
+    const text = rawText.trim();
+    if (!text) return false;
+    const generated = parseCharacterTextLocally(text, 'adjust', {
+      name: selected.name,
+      role: selected.role,
+      physicalDescription: selected.physicalDescription,
+      stylePrompt: selected.stylePrompt,
+      negativePrompt: selected.negativePrompt,
+      voiceId: selected.voice.voiceId,
+      voiceNotes: selected.voice.notes || '',
+    });
+    onUpdateCharacter(selected.id, {
+      name: generated.name,
+      role: generated.role,
+      physicalDescription: generated.physicalDescription,
+      stylePrompt: generated.stylePrompt,
+      negativePrompt: generated.negativePrompt,
+      voice: {
+        ...selected.voice,
+        voiceId: generated.voiceId,
+        notes: generated.voiceNotes,
+      },
+    });
+    setAdjustError(null);
+    onNotify(`Campos de "${generated.name}" preenchidos automaticamente.`, 'success');
+    return true;
+  };
+
   const handleAdjustFromText = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!selected) return;
@@ -268,6 +302,7 @@ export function CharacterLibrary({
     try {
       const generated = await generateCharacterFromText({
         prompt,
+        text: prompt,
         mode: 'adjust',
         currentCharacter: {
           name: selected.name,
@@ -295,7 +330,7 @@ export function CharacterLibrary({
       setAdjustPrompt('');
       onNotify(
         generated.usedLocalFallback
-          ? `Campos de "${generated.name}" preenchidos pelo parser local (API indisponível).`
+          ? `Campos de "${generated.name}" preenchidos automaticamente.`
           : `Campos de "${generated.name}" atualizados a partir do texto.`,
         'success'
       );
@@ -530,13 +565,21 @@ export function CharacterLibrary({
                 </div>
 
                 <textarea
-                  rows={2}
+                  rows={3}
                   value={adjustPrompt}
                   onChange={(e) => {
                     setAdjustPrompt(e.target.value);
                     if (adjustError) setAdjustError(null);
                   }}
-                  placeholder="Ex.: Deixe mais velho com óculos escuros, troque a roupa para jaqueta de couro azul e ajuste a voz para um tom mais firme e pausado..."
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData('text') || '';
+                    if (pasted && hasStructuredCharacterLabels(pasted)) {
+                      window.setTimeout(() => {
+                        applyParsedFieldsToSelected(pasted);
+                      }, 0);
+                    }
+                  }}
+                  placeholder="Cole um bloco (Nome:, Função:, Descrição física:, Estilo:, Voz:) para preencher na hora ou descreva o ajuste desejado..."
                   className="w-full rounded-lg border border-[#22334F] bg-[#090E18] px-3 py-2 text-xs sm:text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 resize-none"
                 />
 
@@ -572,23 +615,38 @@ export function CharacterLibrary({
                     </button>
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={isAdjusting || !adjustPrompt.trim()}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    {isAdjusting ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>Ajustando...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Wand2 className="h-3.5 w-3.5" />
-                        <span>Aplicar ajustes</span>
-                      </>
-                    )}
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isAdjusting || !adjustPrompt.trim()}
+                      onClick={() => {
+                        if (applyParsedFieldsToSelected(adjustPrompt)) {
+                          setAdjustPrompt('');
+                        }
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#2A3F63] bg-[#121D31] px-3 py-2 text-xs font-medium text-slate-200 hover:border-amber-500/70 hover:text-white disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <span>Separar campos</span>
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={isAdjusting || !adjustPrompt.trim()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {isAdjusting ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>Ajustando...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Wand2 className="h-3.5 w-3.5" />
+                          <span>Aplicar ajustes</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               </form>
 
