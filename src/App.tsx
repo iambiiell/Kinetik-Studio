@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, FolderPlus, Info, X } from 'lucide-react';
 import { CharacterLibrary } from './components/characters/CharacterLibrary';
 import { ExportPanel } from './components/export/ExportPanel';
@@ -16,6 +16,16 @@ export default function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>('estudio');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+
+  // Ao abrir Personagens ou Estúdio, garante via GET/POST /api/projects um project_id UUID válido no Aiven
+  useEffect(() => {
+    if (
+      (activeView === 'personagens' || activeView === 'estudio') &&
+      store.syncStatus === 'conectado'
+    ) {
+      void store.ensureActiveProjectPersisted();
+    }
+  }, [activeView, store.ensureActiveProjectPersisted, store.syncStatus]);
 
   const handleOpenProject = (projectId: string) => {
     store.setActiveProjectId(projectId);
@@ -76,6 +86,7 @@ export default function App() {
         syncMessage={store.syncMessage}
         pendingSyncCount={store.pendingSyncCount}
         onRetrySync={store.retrySync}
+        onRetryPending={store.retryPendingSync}
         onResetDemo={store.resetDemoData}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -109,6 +120,8 @@ export default function App() {
               onDeleteCharacter={store.deleteCharacter}
               onNotify={store.notify}
               isRestoringDemo={store.isRestoringDemo}
+              pendingSyncIds={store.pendingSyncIds}
+              onResendCharacter={store.resendCharacterSync}
             />
           )}
 

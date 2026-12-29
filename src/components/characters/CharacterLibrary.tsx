@@ -35,6 +35,8 @@ interface CharacterLibraryProps {
   onDeleteCharacter: (characterId: string) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   isRestoringDemo?: boolean;
+  pendingSyncIds?: string[];
+  onResendCharacter?: (characterId: string) => void;
 }
 
 const ANGLES: ReferenceAngle[] = ['frontal', 'perfil', 'tres_quartos'];
@@ -52,6 +54,8 @@ export function CharacterLibrary({
   onDeleteCharacter,
   onNotify,
   isRestoringDemo = false,
+  pendingSyncIds = [],
+  onResendCharacter,
 }: CharacterLibraryProps) {
   const [selectedId, setSelectedId] = useState<string | null>(characters[0]?.id ?? null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -516,8 +520,23 @@ export function CharacterLibrary({
                   <h3 className="font-display text-xl font-semibold text-slate-100">
                     {selected.name}
                   </h3>
-                  <div className="mt-1 text-xs text-slate-400">
-                    {selected.role || 'Defina o papel narrativo deste personagem'}
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                    <span>{selected.role || 'Defina o papel narrativo deste personagem'}</span>
+                    {pendingSyncIds.includes(selected.id) && (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-400">
+                        <span aria-hidden="true">·</span>
+                        <span>Pendente de sync</span>
+                        {onResendCharacter && (
+                          <button
+                            type="button"
+                            onClick={() => onResendCharacter(selected.id)}
+                            className="underline underline-offset-2 hover:text-amber-300 transition-colors"
+                          >
+                            Reenviar
+                          </button>
+                        )}
+                      </span>
+                    )}
                   </div>
                 </div>
 

@@ -29,6 +29,7 @@ interface SidebarProps {
   syncMessage: string;
   pendingSyncCount: number;
   onRetrySync: () => void;
+  onRetryPending?: () => void;
   onResetDemo: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -59,6 +60,7 @@ export function Sidebar({
   syncMessage,
   pendingSyncCount,
   onRetrySync,
+  onRetryPending,
   onResetDemo,
   mobileOpen,
   onCloseMobile,
@@ -229,10 +231,10 @@ export function Sidebar({
           <SyncIcon className={`h-3.5 w-3.5 mt-0.5 shrink-0 ${syncMeta.iconClass}`} strokeWidth={1.8} />
           <div className="min-w-0 flex-1">
             <div className={`font-medium truncate ${syncMeta.textClass}`}>{syncMeta.label}</div>
-            <div className="text-slate-500 truncate">{syncMessage}</div>
+            <div className="text-slate-500 line-clamp-2 break-words">{syncMessage}</div>
             {pendingSyncCount > 0 && (
-              <div className="mt-0.5 text-[10px] font-medium text-amber-400 truncate">
-                Pendente de sync ({pendingSyncCount})
+              <div className="mt-1 flex items-center gap-2 text-[10px] font-medium text-amber-400">
+                <span>Pendente de sync ({pendingSyncCount})</span>
               </div>
             )}
           </div>
@@ -240,6 +242,18 @@ export function Sidebar({
             <RefreshCw className="h-3 w-3 mt-1 shrink-0 text-slate-600 group-hover:text-slate-300 transition-colors" />
           )}
         </button>
+
+        {pendingSyncCount > 0 && onRetryPending && (
+          <button
+            type="button"
+            disabled={syncStatus === 'sincronizando'}
+            onClick={onRetryPending}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3 w-3 ${syncStatus === 'sincronizando' ? 'animate-spin' : ''}`} />
+            <span>Reenviar pendentes ({pendingSyncCount})</span>
+          </button>
+        )}
 
         <button
           type="button"
