@@ -19,7 +19,15 @@ export interface ApiResult<T> {
   unconfigured?: boolean;
   error?: string;
   code?: string | null;
+  field?: string | null;
+  column?: string | null;
   detail?: string;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
 }
 
 export interface AssetMetadataInput {
@@ -96,6 +104,8 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<ApiResult<
             ? `HTTP ${response.status} ${response.statusText}`
             : `Falha HTTP ${response.status} ao acessar ${url}.`;
       const code = typeof json?.code === 'string' ? json.code : null;
+      const field = typeof json?.field === 'string' ? json.field : null;
+      const column = typeof json?.column === 'string' ? json.column : field;
       const detail = typeof json?.detail === 'string' ? json.detail : undefined;
       return {
         ok: false,
@@ -104,6 +114,8 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<ApiResult<
         unconfigured: response.status === 503 && json?.configured === false,
         error: errorMsg,
         code,
+        field,
+        column,
         detail,
       };
     }
@@ -203,24 +215,157 @@ export const aivenSync = {
   },
 
   // --- Personagens ---
-  async fetchCharacters(): Promise<ApiResult<{ characters: Character[] }>> {
-    return fetchJson<{ characters: Character[] }>('/api/characters', { method: 'GET' });
+  async fetchCharacters(projectId?: string): Promise<ApiResult<{ characters: Character[] }>> {
+    const query = projectId && isValidUuid(projectId)
+      ? `?projectId=${encodeURIComponent(projectId.trim())}`
+      : '';
+    return fetchJson<{ characters: Character[] }>(`/api/characters${query}`, { method: 'GET' });
   },
 
-  async upsertCharacter(character: Character): Promise<ApiResult<{ character: Character }>> {
+  async upsertCharacter(
+    character: Character & { project_id?: string | null; voice_id?: string; voice_notes?: string },
+    activeProjectId?: string | null
+  ): Promise<ApiResult<{ character: Character }>> {
+    const cleanId = (val: unknown): string => {
+      if (val === undefined || val === null) return '';
+      const s = String(val).trim();
+      return !s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined' ? '' : s;
+    };
+
+    const rawProjectId = cleanId(character.projectId ?? character.project_id ?? activeProjectId);
+    if (!rawProjectId || !isValidUuid(rawProjectId)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'MISSING_PROJECT_ID',
+        field: 'project_id',
+        column: 'project_id',
+        error:
+          'Selecione ou salve um projeto ativo antes de sincronizar o personagem (project_id inválido ou ausente).',
+      };
+    }
+
+    const name = (character.name ?? '').trim();
+    if (!name) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        field: 'name',
+        column: 'name',
+        error: 'Informe o nome do personagem antes de sincronizar (campo name obrigatório).',
+      };
+    }
+
+    const physicalDescription = character.physicalDescription ?? '';
+    const stylePrompt = character.stylePrompt ?? '';
+    const negativePrompt = character.negativePrompt ?? '';
+    const normalized = stripDataUrisDeep({
+      ...character,
+      name,
+      projectId: rawProjectId,
+      project_id: rawProjectId,
+      physicalDescription,
+      physical_description: physicalDescription,
+      stylePrompt,
+      style_prompt: stylePrompt,
+      negativePrompt,
+      negative_prompt: negativePrompt,
+      voiceId: character.voice?.voiceId ?? character.voice_id,
+      voice_id: character.voice?.voiceId ?? character.voice_id,
+      voiceNotes: character.voice?.notes ?? character.voice_notes,
+      voice_notes: character.voice?.notes ?? character.voice_notes,
+    });
+
     return fetchJson<{ character: Character }>('/api/characters', {
       method: 'POST',
-      body: JSON.stringify(stripDataUrisDeep(character)),
+      body: JSON.stringify(normalized),
     });
   },
 
   async updateCharacter(
     id: string,
-    patch: Partial<Character>
+    patch: Partial<Character> & { project_id?: string | null; voice_id?: string; voice_notes?: string },
+    activeProjectId?: string | null
   ): Promise<ApiResult<{ character: Character }>> {
+    if (!isValidUuid(id)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_UUID',
+        field: 'id',
+        column: 'id',
+        error: 'O id do personagem precisa ser um UUID válido.',
+      };
+    }
+
+    const cleanId = (val: unknown): string => {
+      if (val === undefined || val === null) return '';
+      const s = String(val).trim();
+      return !s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined' ? '' : s;
+    };
+
+    const hasProjectIdProp =
+      patch.projectId !== undefined || patch.project_id !== undefined || activeProjectId !== undefined;
+    const rawProjectId = cleanId(patch.projectId ?? patch.project_id ?? activeProjectId);
+    if (hasProjectIdProp) {
+      if (!rawProjectId || !isValidUuid(rawProjectId)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'MISSING_PROJECT_ID',
+          field: 'project_id',
+          column: 'project_id',
+          error:
+            'Selecione ou salve um projeto ativo antes de atualizar o personagem (project_id inválido ou ausente).',
+        };
+      }
+    }
+
+    if (patch.name !== undefined && !patch.name.trim()) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        field: 'name',
+        column: 'name',
+        error: 'O nome do personagem não pode ficar vazio (campo name obrigatório).',
+      };
+    }
+
+    const normalized = stripDataUrisDeep({
+      id,
+      ...patch,
+      ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+      ...(rawProjectId && isValidUuid(rawProjectId)
+        ? { projectId: rawProjectId, project_id: rawProjectId }
+        : {}),
+      ...(patch.physicalDescription !== undefined
+        ? { physicalDescription: patch.physicalDescription, physical_description: patch.physicalDescription }
+        : {}),
+      ...(patch.stylePrompt !== undefined
+        ? { stylePrompt: patch.stylePrompt, style_prompt: patch.stylePrompt }
+        : {}),
+      ...(patch.negativePrompt !== undefined
+        ? { negativePrompt: patch.negativePrompt, negative_prompt: patch.negativePrompt }
+        : {}),
+      ...(patch.voice?.voiceId !== undefined || patch.voice_id !== undefined
+        ? {
+            voiceId: patch.voice?.voiceId ?? patch.voice_id,
+            voice_id: patch.voice?.voiceId ?? patch.voice_id,
+          }
+        : {}),
+      ...(patch.voice?.notes !== undefined || patch.voice_notes !== undefined
+        ? {
+            voiceNotes: patch.voice?.notes ?? patch.voice_notes,
+            voice_notes: patch.voice?.notes ?? patch.voice_notes,
+          }
+        : {}),
+    });
+
     return fetchJson<{ character: Character }>('/api/characters', {
       method: 'PUT',
-      body: JSON.stringify(stripDataUrisDeep({ id, ...patch })),
+      body: JSON.stringify(normalized),
     });
   },
 

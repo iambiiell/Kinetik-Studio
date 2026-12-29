@@ -49,6 +49,7 @@ export interface VoiceReference {
 
 export interface Character {
   id: string;
+  projectId?: string;
   name: string;
   role: string;
   physicalDescription: string;

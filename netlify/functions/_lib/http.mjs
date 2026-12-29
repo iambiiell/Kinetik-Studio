@@ -51,18 +51,31 @@ export function dbErrorResponse(err, fallbackMessage = 'Erro ao acessar o banco 
   const code = typeof err?.code === 'string' ? err.code : null;
   const detail = redactDbSecrets(err?.message || 'Erro desconhecido no PostgreSQL.');
 
+  const rawCol =
+    typeof err?.column === 'string' && err.column.trim() ? err.column.trim() : null;
+
   if (code === '22P02') {
     return jsonResponse(400, {
       ok: false,
-      error: 'Formato de identificador (UUID) ou dado inválido.',
+      error: rawCol
+        ? `Formato inválido no campo ${rawCol}.`
+        : 'Formato de identificador (UUID) ou dado inválido.',
+      field: rawCol,
+      column: rawCol,
       code,
       detail,
     });
   }
   if (code === '23503') {
+    const keyMatch = detail.match(/Key \(([^)]+)\)=/i);
+    const fkCol = rawCol || (keyMatch ? keyMatch[1].trim() : null);
     return jsonResponse(409, {
       ok: false,
-      error: 'Não foi possível concluir a operação devido a registros vinculados (foreign key).',
+      error: fkCol
+        ? `Referência inválida ou inexistente no campo ${fkCol} (foreign key).`
+        : 'Não foi possível concluir a operação devido a registros vinculados (foreign key).',
+      field: fkCol,
+      column: fkCol,
       code,
       detail,
     });
@@ -71,22 +84,36 @@ export function dbErrorResponse(err, fallbackMessage = 'Erro ao acessar o banco 
     return jsonResponse(409, {
       ok: false,
       error: 'Já existe um registro com este identificador.',
+      field: rawCol,
+      column: rawCol,
       code,
       detail,
     });
   }
   if (code === '23502') {
+    const columnMatch = detail.match(/null value in column "([^"]+)"/i);
+    const missingColumn = rawCol || (columnMatch ? columnMatch[1] : null);
     return jsonResponse(400, {
       ok: false,
-      error: 'Campo obrigatório ausente para gravar no banco.',
+      error: missingColumn
+        ? `Campo obrigatório ausente: ${missingColumn}.`
+        : 'Campo obrigatório ausente para gravar no banco.',
+      field: missingColumn,
+      column: missingColumn,
       code,
       detail,
     });
   }
   if (code === '23514') {
+    const constraintMatch = detail.match(/violates check constraint "([^"]+)"/i);
+    const constraintName = rawCol || (constraintMatch ? constraintMatch[1] : null);
     return jsonResponse(400, {
       ok: false,
-      error: 'Valor fora do permitido pela validação da tabela.',
+      error: constraintName
+        ? `Valor fora do permitido pela validação (${constraintName}).`
+        : 'Valor fora do permitido pela validação da tabela.',
+      field: rawCol,
+      column: rawCol,
       code,
       detail,
     });

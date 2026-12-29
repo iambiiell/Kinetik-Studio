@@ -99,6 +99,7 @@ export async function handler(event) {
     if (method === 'GET') {
       const CHARACTER_SELECT_CANDIDATES = [
         'id',
+        'project_id',
         'owner_type',
         'name',
         'role',
@@ -150,11 +151,32 @@ export async function handler(event) {
         }
       }
 
+      const filterProjectId =
+        getQueryParam(event, 'projectId') || getQueryParam(event, 'project_id');
+      if (filterProjectId && !isValidUuid(filterProjectId)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Parâmetro project_id inválido. Informe um UUID válido.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'INVALID_UUID',
+        });
+      }
+
       const orderSql = buildOrderByClause(charMeta, [
         ['created_at', 'ASC'],
         ['name', 'ASC'],
       ]);
-      const res = await pool.query(`SELECT ${charSelect} FROM public.characters ${orderSql}`);
+      const whereByProject =
+        filterProjectId && hasColumn(charMeta, 'project_id')
+          ? `WHERE project_id = $1${isUuidColumn(charMeta, 'project_id') ? '::uuid' : ''}`
+          : '';
+      const res = whereByProject
+        ? await pool.query(
+            `SELECT ${charSelect} FROM public.characters ${whereByProject} ${orderSql}`,
+            [filterProjectId]
+          )
+        : await pool.query(`SELECT ${charSelect} FROM public.characters ${orderSql}`);
       try {
         const characters = res.rows.map((row) => mapCharacterRow(row));
         return jsonResponse(200, { ok: true, characters });
@@ -168,10 +190,32 @@ export async function handler(event) {
       }
     }
 
-    const [scenesMeta, assetsMeta] = await Promise.all([
+    const [projectsMeta, scenesMeta, assetsMeta] = await Promise.all([
+      getTableMeta(pool, 'projects'),
       getTableMeta(pool, 'scenes'),
       getTableMeta(pool, 'kinetik_assets'),
     ]);
+
+    const normalizeUuidInput = (value) => {
+      if (value === undefined || value === null) return '';
+      const trimmed = String(value).trim();
+      if (!trimmed || trimmed.toLowerCase() === 'null' || trimmed.toLowerCase() === 'undefined') {
+        return '';
+      }
+      return trimmed;
+    };
+
+    const projectExists = async (projectId) => {
+      if (!projectId || projectsMeta.columns.size === 0 || !hasColumn(projectsMeta, 'id')) {
+        return true;
+      }
+      const projIdCast = isUuidColumn(projectsMeta, 'id') ? '::uuid' : '';
+      const check = await pool.query(
+        `SELECT 1 FROM public.projects WHERE id = $1${projIdCast} LIMIT 1`,
+        [projectId]
+      );
+      return check.rowCount > 0;
+    };
 
     if (method === 'POST') {
       const parsed = parseJsonBody(event);
@@ -180,27 +224,77 @@ export async function handler(event) {
       }
       const body = parsed.data;
 
-      const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+      const rawId = normalizeUuidInput(body.id);
       if (rawId && !isValidUuid(rawId)) {
         return jsonResponse(400, {
           ok: false,
           error: 'O campo id do personagem deve ser um UUID válido.',
+          field: 'id',
+          column: 'id',
           code: 'INVALID_UUID',
         });
       }
       const id = rawId || generateUuid();
 
+      const rawProjectId = normalizeUuidInput(body.projectId ?? body.project_id);
+      if (rawProjectId && !isValidUuid(rawProjectId)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O campo project_id deve ser um UUID válido.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'INVALID_UUID',
+        });
+      }
+      if (!rawProjectId && charMeta.notNullColumns?.has('project_id')) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Campo obrigatório ausente: project_id.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      if (rawProjectId && !(await projectExists(rawProjectId))) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O project_id informado ainda não existe na tabela public.projects.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'PROJECT_NOT_FOUND',
+        });
+      }
+
       const name = sanitizeString(body.name, 140);
       if (!name) {
         return jsonResponse(400, {
           ok: false,
-          error: 'Informe o nome do personagem.',
+          error: 'Campo obrigatório ausente: name.',
+          field: 'name',
+          column: 'name',
           code: 'VALIDATION_ERROR',
         });
       }
 
+      const rawVoice =
+        body.voice && typeof body.voice === 'object'
+          ? {
+              ...body.voice,
+              ...(body.voiceId !== undefined || body.voice_id !== undefined
+                ? { voiceId: body.voice.voiceId ?? body.voiceId ?? body.voice_id }
+                : {}),
+              ...(body.voiceNotes !== undefined || body.voice_notes !== undefined
+                ? { notes: body.voice.notes ?? body.voiceNotes ?? body.voice_notes }
+                : {}),
+            }
+          : {
+              voiceId: body.voiceId ?? body.voice_id,
+              notes: body.voiceNotes ?? body.voice_notes,
+            };
+
       const record = {
         id,
+        project_id: rawProjectId || null,
         owner_type: 'character',
         name,
         role: sanitizeString(body.role, 240),
@@ -212,8 +306,25 @@ export async function handler(event) {
         negative_prompt:
           sanitizeString(body.negativePrompt ?? body.negative_prompt, 1000) || DEFAULT_NEGATIVE,
         images: cleanImages(body.images),
-        voice: cleanVoice(body.voice),
+        voice: cleanVoice(rawVoice),
       };
+
+      // Checagem proativa para retornar exatamente qual coluna NOT NULL (sem default) está nula
+      if (charMeta.requiredColumns) {
+        for (const reqCol of charMeta.requiredColumns) {
+          if (reqCol === 'created_at' || reqCol === 'updated_at') continue;
+          const val = record[reqCol];
+          if (val === undefined || val === null) {
+            return jsonResponse(400, {
+              ok: false,
+              error: `Campo obrigatório ausente: ${reqCol}.`,
+              field: reqCol,
+              column: reqCol,
+              code: 'VALIDATION_ERROR',
+            });
+          }
+        }
+      }
 
       const upsert = buildUpsertQuery(charMeta, record, 'id');
       const res = await pool.query(upsert.text, upsert.values);
@@ -226,19 +337,55 @@ export async function handler(event) {
         return jsonResponse(400, { ok: false, error: parsed.error, code: 'INVALID_JSON' });
       }
       const body = parsed.data;
-      const rawId = String(body.id ?? getQueryParam(event, 'id') ?? '').trim();
+      const rawId = normalizeUuidInput(body.id ?? getQueryParam(event, 'id'));
       if (!rawId) {
         return jsonResponse(400, {
           ok: false,
-          error: 'Informe o id do personagem para atualizar.',
+          error: 'Campo obrigatório ausente: id.',
+          field: 'id',
+          column: 'id',
           code: 'VALIDATION_ERROR',
         });
       }
       if (!isValidUuid(rawId)) {
         return jsonResponse(400, {
           ok: false,
-          error: 'O id do personagem deve ser um UUID válido.',
+          error: 'O campo id do personagem deve ser um UUID válido.',
+          field: 'id',
+          column: 'id',
           code: 'INVALID_UUID',
+        });
+      }
+
+      const hasProjectIdProp = body.projectId !== undefined || body.project_id !== undefined;
+      const rawProjectId = hasProjectIdProp
+        ? normalizeUuidInput(body.projectId ?? body.project_id)
+        : undefined;
+      if (hasProjectIdProp && rawProjectId !== '' && !isValidUuid(rawProjectId)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O campo project_id deve ser um UUID válido.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'INVALID_UUID',
+        });
+      }
+      if (hasProjectIdProp && rawProjectId === '' && charMeta.notNullColumns?.has('project_id')) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Campo obrigatório ausente: project_id.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      if (rawProjectId && !(await projectExists(rawProjectId))) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'O project_id informado ainda não existe na tabela public.projects.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'PROJECT_NOT_FOUND',
         });
       }
 
@@ -253,7 +400,30 @@ export async function handler(event) {
       const cur = existing.rows[0];
 
       const patch = {};
-      if (body.name !== undefined) patch.name = sanitizeString(body.name, 140) || cur.name;
+      if (rawProjectId) {
+        patch.project_id = rawProjectId;
+      } else if (charMeta.notNullColumns?.has('project_id') && !cur.project_id) {
+        return jsonResponse(400, {
+          ok: false,
+          error: 'Campo obrigatório ausente: project_id.',
+          field: 'project_id',
+          column: 'project_id',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      if (body.name !== undefined) {
+        const nextName = sanitizeString(body.name, 140);
+        if (!nextName) {
+          return jsonResponse(400, {
+            ok: false,
+            error: 'Campo obrigatório ausente: name.',
+            field: 'name',
+            column: 'name',
+            code: 'VALIDATION_ERROR',
+          });
+        }
+        patch.name = nextName;
+      }
       if (body.role !== undefined) patch.role = sanitizeString(body.role, 240);
       if (body.physicalDescription !== undefined || body.physical_description !== undefined) {
         patch.physical_description = sanitizeString(
@@ -269,8 +439,23 @@ export async function handler(event) {
           sanitizeString(body.negativePrompt ?? body.negative_prompt, 1000) || DEFAULT_NEGATIVE;
       }
       if (body.images !== undefined) patch.images = cleanImages(body.images);
-      if (body.voice !== undefined) {
-        patch.voice = cleanVoice({ ...(cur.voice || {}), ...(body.voice || {}) });
+      if (
+        body.voice !== undefined ||
+        body.voiceId !== undefined ||
+        body.voice_id !== undefined ||
+        body.voiceNotes !== undefined ||
+        body.voice_notes !== undefined
+      ) {
+        patch.voice = cleanVoice({
+          ...(cur.voice || {}),
+          ...(body.voice && typeof body.voice === 'object' ? body.voice : {}),
+          ...(body.voiceId !== undefined || body.voice_id !== undefined
+            ? { voiceId: body.voiceId ?? body.voice_id }
+            : {}),
+          ...(body.voiceNotes !== undefined || body.voice_notes !== undefined
+            ? { notes: body.voiceNotes ?? body.voice_notes }
+            : {}),
+        });
       }
       if (hasColumn(charMeta, 'owner_type') && !cur.owner_type) {
         patch.owner_type = 'character';

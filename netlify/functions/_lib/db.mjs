@@ -180,7 +180,7 @@ export async function getTableMeta(pool, tableName, forceRefresh = false) {
   }
 
   const res = await pool.query(
-    `SELECT column_name, data_type, udt_name
+    `SELECT column_name, data_type, udt_name, is_nullable, column_default
      FROM information_schema.columns
      WHERE table_schema = 'public' AND table_name = $1`,
     [tableName]
@@ -188,12 +188,20 @@ export async function getTableMeta(pool, tableName, forceRefresh = false) {
 
   const columns = new Set();
   const types = new Map();
+  const notNullColumns = new Set();
+  const requiredColumns = new Set();
   for (const row of res.rows) {
     columns.add(row.column_name);
     types.set(row.column_name, (row.udt_name || row.data_type || '').toLowerCase());
+    if (String(row.is_nullable).toUpperCase() === 'NO') {
+      notNullColumns.add(row.column_name);
+      if (row.column_default === null || row.column_default === undefined || row.column_default === '') {
+        requiredColumns.add(row.column_name);
+      }
+    }
   }
 
-  const meta = { tableName, columns, types };
+  const meta = { tableName, columns, types, notNullColumns, requiredColumns };
   tableMetaCache.set(tableName, meta);
   return meta;
 }
@@ -414,6 +422,7 @@ export function mapCharacterRow(row) {
   const r = row && typeof row === 'object' ? row : {};
   return {
     id: r.id != null ? String(r.id) : '',
+    projectId: r.project_id != null ? String(r.project_id) : undefined,
     name: r.name || 'Personagem',
     role: r.role || '',
     physicalDescription: r.physical_description || '',
